@@ -745,3 +745,89 @@ async fn guest_future_transfer_is_observed_from_admission_through_dispatch() -> 
     )));
     Ok(())
 }
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn a_pending_synchronously_lowered_import_reports_that_it_holds_its_caller()
+-> wasmtime::Result<()> {
+    let mut config = Config::new();
+    config.wasm_component_model_async(true);
+    let engine = Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        r#"
+        (component
+            (import "ready" (func $ready async))
+            (import "pending" (func $pending async))
+            (core func $ready (canon lower (func $ready)))
+            (core func $pending (canon lower (func $pending)))
+            (core module $m
+                (import "" "ready" (func $ready))
+                (import "" "pending" (func $pending))
+                (func (export "run") call $ready call $pending))
+            (core instance $i (instantiate $m (with "" (instance
+                (export "ready" (func $ready))
+                (export "pending" (func $pending))))))
+            (func (export "run") async (canon lift (core func $i "run"))))
+    "#,
+    )?;
+    let mut linker = Linker::new(&engine);
+    linker
+        .root()
+        .func_wrap_concurrent("ready", |_: &Accessor<()>, (): ()| {
+            Box::pin(async { Ok(()) })
+        })?;
+    linker
+        .root()
+        .func_wrap_concurrent("pending", |_: &Accessor<()>, (): ()| {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+        })?;
+    let mut store = Store::new(&engine, ());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    store
+        .as_context_mut()
+        .set_runtime_observer(Arc::new(move |event| observed.lock().unwrap().push(event)))?;
+    let instance = linker.instantiate_async(&mut store, &component).await?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    store
+        .run_concurrent(async |accessor| run.call_concurrent(accessor, ()).await)
+        .await??;
+
+    let events = events.lock().unwrap();
+    let imports = events
+        .iter()
+        .filter_map(|event| match event {
+            RuntimeObservation::ActivityStarted {
+                activity,
+                kind: RuntimeActivityKind::Import,
+            } => Some(*activity),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(imports.len(), 2);
+    let position = |predicate: &dyn Fn(&RuntimeObservation) -> bool| {
+        events.iter().position(|event| predicate(event))
+    };
+    let holds = |activity: RuntimeActivityId| {
+        position(
+            &|event| matches!(event, RuntimeObservation::ImportHoldsCaller { activity: held } if *held == activity),
+        )
+    };
+    let finished = |activity: RuntimeActivityId| {
+        position(
+            &|event| matches!(event, RuntimeObservation::ActivityFinished { activity: done } if *done == activity),
+        )
+    };
+    assert_eq!(
+        holds(imports[0]),
+        None,
+        "an import that completes at once holds no caller"
+    );
+    let held = holds(imports[1]).expect("the pending import holds its caller");
+    assert!(held < finished(imports[1]).expect("the pending import finished"));
+    Ok(())
+}

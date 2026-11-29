@@ -1256,6 +1256,9 @@ pub(crate) fn poll_and_block<R: Send + Sync + 'static>(
             let Some(task) = store.materialize_host_task_id()? else {
                 bail_bug!("current thread is not a host thread")
             };
+            if let Some(activity) = &store.current_host_call()?.activity {
+                activity.report_holds_caller();
+            }
 
             // Wrap the future in a closure which will stash its result in the
             // host task and resume this fiber when it completes.
