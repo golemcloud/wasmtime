@@ -96,6 +96,13 @@ pub enum RuntimeObservation {
         /// Runtime classification of the activity.
         kind: RuntimeActivityKind,
     },
+    /// A concurrent host import that its guest caller lowered synchronously did not complete
+    /// at its first poll. The calling guest thread stays suspended until the import completes,
+    /// and the import's [`RuntimeObservation::ActivityFinished`] follows its completion.
+    ImportHoldsCaller {
+        /// Opaque identity of the import's activity.
+        activity: RuntimeActivityId,
+    },
     /// An activity finished.
     ActivityFinished {
         /// Opaque activity identity from the matching start event.
@@ -168,6 +175,16 @@ impl ActivityGuard {
         let activity = RuntimeActivityId::next();
         observer.observe(RuntimeObservation::ActivityStarted { activity, kind });
         Self { observer, activity }
+    }
+}
+
+impl ActivityGuard {
+    /// Reports that this import holds its synchronous caller until it completes.
+    pub(super) fn report_holds_caller(&self) {
+        self.observer
+            .observe(RuntimeObservation::ImportHoldsCaller {
+                activity: self.activity,
+            });
     }
 }
 
