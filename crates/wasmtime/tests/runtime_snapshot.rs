@@ -1169,4 +1169,88 @@ mod gc {
         assert_ne!(expected, 5);
         Ok(())
     }
+
+    /// One retained byte array, garbage arrays, and a check that reads a
+    /// byte of the retained array, so that a lost root fails the check.
+    const GROWTH: &str = r#"
+    (component
+      (core module $m
+        (type $bytes (array (mut i8)))
+        (global $head (mut anyref) (ref.null any))
+        (func (export "retain") (param $n i32)
+          (local $a (ref $bytes))
+          (local.set $a (array.new_default $bytes (local.get $n)))
+          (array.set $bytes (local.get $a)
+            (i32.sub (local.get $n) (i32.const 1)) (i32.const 7))
+          (global.set $head (local.get $a)))
+        (func (export "garbage") (param $n i32)
+          (drop (array.new_default $bytes (local.get $n))))
+        (func (export "clear") (global.set $head (ref.null any)))
+        (func (export "last") (result i32)
+          (local $a (ref $bytes))
+          (local.set $a (ref.cast (ref $bytes) (global.get $head)))
+          (array.get_u $bytes (local.get $a)
+            (i32.sub (array.len (local.get $a)) (i32.const 1)))))
+      (core instance $i (instantiate $m))
+      (func (export "retain") (param "n" u32) (canon lift (core func $i "retain")))
+      (func (export "garbage") (param "n" u32) (canon lift (core func $i "garbage")))
+      (func (export "clear") (canon lift (core func $i "clear")))
+      (func (export "last") (result u32) (canon lift (core func $i "last"))))
+    "#;
+
+    /// After a collection, the collector decides from the live set it
+    /// measured whether an allocation that does not fit collects or grows
+    /// the heap. A restored heap keeps that measure and its size, so the
+    /// same allocations grow it as they grow the live heap.
+    #[tokio::test]
+    async fn a_restored_gc_heap_grows_as_the_live_heap_does() -> Result<()> {
+        let engine = engine()?;
+        let component = Component::new(&engine, GROWTH)?;
+        let mut live = Store::new(&engine, ());
+        let instance = Linker::new(&engine)
+            .instantiate_async(&mut live, &component)
+            .await?;
+        run(&mut live, &instance, "retain", &[420_000]).await?;
+        run(&mut live, &instance, "garbage", &[4096]).await?;
+        run(&mut live, &instance, "garbage", &[4096]).await?;
+        live.gc_async(None).await?;
+
+        let ids = instance.snapshot_func_ref_ids(&mut live);
+        let heap = instance.snapshot_gc_heap(&mut live, &ids)?.unwrap();
+        assert!(heap.last_post_gc_allocated_bytes.unwrap() >= 420_000);
+        let core = instance.snapshot_core_instances(&mut live).remove(0);
+        let raw_head = core
+            .snapshot_globals(&mut live)
+            .remove(0)
+            .1
+            .snapshot_gc_ref(&mut live)?;
+
+        let mut fresh = Store::new(&engine, ());
+        let restored = Linker::new(&engine)
+            .instantiate_async(&mut fresh, &component)
+            .await?;
+        unsafe {
+            restored.snapshot_restore_gc_heap(&mut fresh, &heap).await?;
+            let core = restored.snapshot_core_instances(&mut fresh).remove(0);
+            core.snapshot_globals(&mut fresh)
+                .remove(0)
+                .1
+                .snapshot_set_gc_ref(&mut fresh, raw_head)?;
+        }
+        assert_eq!(run(&mut fresh, &restored, "last", &[]).await?, 7);
+        assert_eq!(fresh.gc_heap_capacity(), live.gc_heap_capacity());
+
+        let before = live.gc_heap_capacity();
+        for (store, instance) in [(&mut live, &instance), (&mut fresh, &restored)] {
+            run(store, instance, "clear", &[]).await?;
+            run(store, instance, "retain", &[180_000]).await?;
+            assert_eq!(run(store, instance, "last", &[]).await?, 7);
+        }
+        assert!(
+            live.gc_heap_capacity() > before,
+            "the tail grows the live heap, so it tells the two heuristics apart"
+        );
+        assert_eq!(fresh.gc_heap_capacity(), live.gc_heap_capacity());
+        Ok(())
+    }
 }

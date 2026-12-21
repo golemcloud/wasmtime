@@ -51,14 +51,20 @@ pub struct GcHeapImage {
     pub func_refs: Vec<Option<FuncRefId>>,
     /// Each engine type index found in an object header, with its key.
     pub types: Vec<(u32, TypeKey)>,
+    /// The size of the heap in bytes, which can exceed the semi-spaces while
+    /// the second half is active.
+    pub capacity: u64,
+    /// The allocated bytes after the last collection, which steer whether
+    /// the next allocation that does not fit collects or grows the heap.
+    pub last_post_gc_allocated_bytes: Option<u64>,
 }
 
 impl component::Instance {
     /// Captures the GC heap of `store`, which only this component instance
     /// uses. Returns `None` when the store has no GC heap.
     ///
-    /// Run a collection first: dead objects are imaged too, and a dead
-    /// externref or exception object declines the image. Fails when a GC
+    /// Dead objects are imaged too, and a dead externref or exception object
+    /// declines the image. Fails when a GC
     /// root other than a global refers to the heap (see
     /// [`component::Instance::snapshot_restore_gc_heap`]).
     pub fn snapshot_gc_heap(
@@ -84,6 +90,11 @@ impl component::Instance {
             })
             .collect::<Result<_>>()?;
         let bytes = gc.gc_heap.heap_slice()[state[0] as usize..state[4] as usize].to_vec();
+        let capacity = u64::try_from(gc.gc_heap.heap_slice().len())?;
+        let last_post_gc_allocated_bytes = gc
+            .last_post_gc_allocated_bytes
+            .map(u64::try_from)
+            .transpose()?;
         let func_refs = gc
             .func_ref_table
             .snapshot_entries()
@@ -100,6 +111,8 @@ impl component::Instance {
             bytes,
             func_refs,
             types,
+            capacity,
+            last_post_gc_allocated_bytes,
         }))
     }
 
@@ -166,7 +179,11 @@ impl component::Instance {
         vm::snapshot_heap_state(&*store.require_gc_store()?.gc_heap)?;
         check_roots(store)?;
         let have = store.require_gc_store()?.gc_heap.heap_slice().len();
-        let need = active_end.max(idle_end) as usize;
+        let need = usize::try_from(image.capacity)?;
+        ensure!(
+            active_end.max(idle_end) as usize <= need,
+            "GC heap image state does not fit its capacity"
+        );
         if have < need {
             store
                 .grow_gc_heap(limiter.as_mut(), (need - have) as u64, Asyncness::Yes)
@@ -177,6 +194,10 @@ impl component::Instance {
             gc.gc_heap.heap_slice().len() >= need,
             "could not grow the GC heap to the image size"
         );
+        gc.last_post_gc_allocated_bytes = image
+            .last_post_gc_allocated_bytes
+            .map(usize::try_from)
+            .transpose()?;
         vm::snapshot_set_heap_state(&mut *gc.gc_heap, image.state)?;
         gc.gc_heap.heap_slice_mut()[start as usize..bump as usize].copy_from_slice(&image.bytes);
         if type_map.iter().any(|(old, new)| old != new) {
