@@ -126,6 +126,9 @@ pub(crate) mod stack;
 #[cfg(feature = "async")]
 pub use stack::*;
 
+#[cfg(feature = "snapshot")]
+pub mod snapshot;
+
 #[cfg(feature = "coredump")]
 mod coredump;
 #[cfg(feature = "coredump")]

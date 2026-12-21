@@ -248,6 +248,10 @@ trace-log = ["wasmtime-cranelift?/trace-log"]
 # errors such as backtraces.
 demangle = ["wasmtime-environ/demangle"]
 
+# Enable host access to the state of component instances for runtime
+# snapshots.
+snapshot = ["runtime", "std", "component-model"]
+
 # Enable support for generating core dumps on traps.
 coredump = ["dep:wasm-encoder", "runtime", "std"]
 

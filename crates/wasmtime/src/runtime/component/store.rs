@@ -701,3 +701,7 @@ impl ComponentTaskState {
         }
     }
 }
+
+#[cfg(feature = "snapshot")]
+#[path = "store_snapshot.rs"]
+mod snapshot_hooks;

@@ -772,6 +772,10 @@ impl MemoryImageSlot {
     }
 }
 
+#[cfg(feature = "snapshot")]
+#[path = "cow_snapshot.rs"]
+mod snapshot;
+
 #[cfg(all(test, target_os = "linux", not(miri)))]
 mod test {
     use super::*;

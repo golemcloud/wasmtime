@@ -104,6 +104,16 @@ impl ResourceType {
         }
     }
 
+    #[cfg(feature = "snapshot")]
+    /// Whether the host defined this resource type, so that its
+    /// representation is an index chosen by the host, not by a guest.
+    pub fn is_host_defined(&self) -> bool {
+        matches!(
+            self.kind,
+            ResourceTypeKind::Host(_) | ResourceTypeKind::HostDynamic(_)
+        )
+    }
+
     pub(crate) fn as_host_dynamic(&self) -> Option<u32> {
         match self.kind {
             ResourceTypeKind::HostDynamic(payload) => Some(payload),
