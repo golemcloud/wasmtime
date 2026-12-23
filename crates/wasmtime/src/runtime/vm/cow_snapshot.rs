@@ -110,3 +110,15 @@ impl MemoryImageSlot {
         Ok(())
     }
 }
+
+impl MemoryImage {
+    /// The offset in the linear memory where this image starts, and its
+    /// bytes.
+    pub(crate) fn snapshot_data(&self) -> (usize, &[u8]) {
+        let bytes = self.module_source.wasm_data();
+        (
+            self.linear_memory_offset.byte_count(),
+            &bytes[self.module_source_offset..][..self.len.byte_count()],
+        )
+    }
+}

@@ -24,3 +24,27 @@ impl Memory {
             .map_snapshot_image(&image.0)
     }
 }
+
+impl Memory {
+    /// The data image that instantiation of this memory's module maps
+    /// copy-on-write, or `None` when the module maps none. A page that the
+    /// guest has not written since instantiation holds the image's bytes,
+    /// or zeros outside the image. The image belongs to the module, so every
+    /// instance of the module shares it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this memory doesn't belong to `store`.
+    #[cfg(all(feature = "snapshot", has_virtual_memory))]
+    pub fn snapshot_data_image(
+        &self,
+        store: impl AsContext,
+    ) -> Result<Option<crate::snapshot::DataImage>> {
+        let store = store.as_context().0;
+        Ok(self
+            .instance
+            .get(store)
+            .snapshot_module_memory_image(self.index)?
+            .map(crate::snapshot::DataImage))
+    }
+}
