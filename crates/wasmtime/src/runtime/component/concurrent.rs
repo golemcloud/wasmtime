@@ -204,6 +204,8 @@ mod func;
 mod future_stream_any;
 mod futures_and_streams;
 mod observation;
+#[cfg(feature = "snapshot")]
+mod snapshot;
 pub(crate) mod table;
 #[cfg(feature = "task-group-hook")]
 mod task_group_hook;

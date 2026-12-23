@@ -42,6 +42,8 @@ mod handle_table;
 mod libcalls;
 mod resources;
 
+#[cfg(feature = "snapshot")]
+pub use self::handle_table::SlotImage;
 pub use self::handle_table::{HandleCounter, HandleTable, RemovedResource};
 #[cfg(feature = "component-model-async")]
 pub use self::handle_table::{ThreadHandleTable, TransmitLocalState, Waitable};
@@ -926,6 +928,14 @@ impl ComponentInstance {
     /// Panics if `idx` hasn't been initialized yet.
     pub fn instance(&self, idx: RuntimeInstanceIndex) -> InstanceId {
         self.instances[idx]
+    }
+
+    /// Returns every core instance of this component instance, in
+    /// `RuntimeInstanceIndex` order, which is the same for every
+    /// instantiation of the same component.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn snapshot_instance_ids(&self) -> impl ExactSizeIterator<Item = InstanceId> + '_ {
+        self.instances.values().copied()
     }
 
     fn instances_mut(self: Pin<&mut Self>) -> &mut TryPrimaryMap<RuntimeInstanceIndex, InstanceId> {

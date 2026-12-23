@@ -835,3 +835,7 @@ pub fn validate_atomic_addr(
     let addr = usize::try_from(addr).unwrap();
     Ok(def.base.as_ptr().wrapping_add(addr))
 }
+
+#[cfg(all(feature = "snapshot", has_virtual_memory))]
+#[path = "memory_snapshot.rs"]
+mod snapshot;

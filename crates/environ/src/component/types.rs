@@ -391,6 +391,11 @@ impl ComponentTypes {
     pub fn push_resource_table(&mut self, table: TypeResourceTable) -> TypeResourceTableIndex {
         self.resource_tables.push(table)
     }
+
+    /// Returns the number of resource tables in this component.
+    pub fn resource_tables_len(&self) -> usize {
+        self.resource_tables.len()
+    }
 }
 
 macro_rules! impl_index {
