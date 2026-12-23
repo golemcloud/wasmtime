@@ -1022,16 +1022,6 @@ impl Instance {
         Ok(())
     }
 
-    /// The copy-on-write image that instantiation maps into the defined
-    /// memory `index`, if the module has one.
-    #[cfg(all(feature = "snapshot", has_virtual_memory))]
-    pub(crate) fn snapshot_module_memory_image(
-        &self,
-        index: DefinedMemoryIndex,
-    ) -> Result<Option<Arc<crate::runtime::vm::MemoryImage>>> {
-        Ok(self.runtime_info.memory_image(index)?.cloned())
-    }
-
     /// Get a locally-defined memory.
     pub fn get_defined_memory_mut(self: Pin<&mut Self>, index: DefinedMemoryIndex) -> &mut Memory {
         &mut self.memories_mut()[index].1

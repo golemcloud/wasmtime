@@ -104,3 +104,19 @@ impl Instance {
         Ok(())
     }
 }
+
+impl Instance {
+    /// The module's copy-on-write image that instantiation mapped into the
+    /// defined memory `index`, or `None` when instantiation mapped none and
+    /// initialized the memory by writes.
+    #[cfg(all(feature = "snapshot", has_virtual_memory))]
+    pub(crate) fn snapshot_module_memory_image(
+        &self,
+        index: DefinedMemoryIndex,
+    ) -> Result<Option<Arc<crate::runtime::vm::MemoryImage>>> {
+        if self.memories[index].1.needs_init() {
+            return Ok(None);
+        }
+        Ok(self.runtime_info.memory_image(index)?.cloned())
+    }
+}

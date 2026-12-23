@@ -1254,3 +1254,55 @@ mod gc {
         Ok(())
     }
 }
+
+/// A memory of two pages with one active data segment in the second page.
+const DATA_IMAGE: &str = r#"
+(component
+  (core module $m
+    (memory 2)
+    (data (i32.const 65536) "ABC")
+    (func (export "mutate")
+      (i32.store8 (i32.const 65536) (i32.const 0x58))
+      (i32.store8 (i32.const 65540) (i32.const 0x59))))
+  (core instance $i (instantiate $m))
+  (func (export "mutate") (canon lift (core func $i "mutate"))))
+"#;
+
+#[test]
+fn the_data_image_is_the_baseline_of_the_module_mapping_and_outlives_its_engine() -> Result<()> {
+    for cow in [true, false] {
+        let mut config = Config::new();
+        config.memory_init_cow(cow);
+        let engine = Engine::new(&config)?;
+        let component = Component::new(&engine, DATA_IMAGE)?;
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+        let core = instance.snapshot_core_instances(&mut store).remove(0);
+        let memory = core.snapshot_memories(&mut store).remove(0).1;
+        assert_eq!(&memory.data(&store)[65536..65539], b"ABC");
+        instance
+            .get_typed_func::<(), ()>(&mut store, "mutate")?
+            .call(&mut store, ())?;
+        assert_eq!(&memory.data(&store)[65536..65541], b"XBC\0Y");
+        let image = memory.snapshot_data_image(&store)?;
+        drop((store, instance, component, engine));
+
+        if !cow {
+            // Instantiation wrote the segment into the memory, so there is
+            // no mapping.
+            assert!(image.is_none(), "an image without copy-on-write");
+            continue;
+        }
+        let image = image.expect("an image with copy-on-write");
+        let host_page = image.bytes().len();
+        assert_eq!(image.offset(), 65536);
+        assert!(host_page >= 4096 && host_page.is_power_of_two());
+        assert_eq!(
+            &image.bytes()[..3],
+            b"ABC",
+            "the guest's writes stay private"
+        );
+        assert!(image.bytes()[3..].iter().all(|byte| *byte == 0));
+    }
+    Ok(())
+}
