@@ -18,10 +18,10 @@
 //!   depend on the store, and back.
 //! * [`MemoryImage`] and [`Memory::snapshot_map_image`] restore a memory by
 //!   mapping an image copy-on-write, as instantiation maps a module's data.
-//! * [`DataImage`] and [`Memory::snapshot_data_image`] give the baseline of
-//!   the copy-on-write mapping that instantiation made of a memory's module
-//!   data, not the memory's current contents; the consumer overlays the
-//!   writes made after the mapping.
+//! * [`DataImage`] and [`Memory::snapshot_data_image`] give the module's data
+//!   image, the baseline of the copy-on-write mapping of a memory's module
+//!   data. It does not follow the memory's current contents or slot state;
+//!   the consumer overlays the writes made after instantiation.
 
 use crate::component;
 use crate::prelude::*;
@@ -297,9 +297,9 @@ impl MemoryImage {
     }
 }
 
-/// The baseline of the copy-on-write mapping of a module's linear memory,
-/// which [`Memory::snapshot_data_image`] gives. Pages outside it are zero in
-/// the baseline.
+/// The data image of a module's linear memory, the baseline of its
+/// copy-on-write mapping, which [`Memory::snapshot_data_image`] gives. Pages
+/// outside it are zero in the baseline.
 #[cfg(has_virtual_memory)]
 #[derive(Clone)]
 pub struct DataImage(pub(crate) Arc<vm::MemoryImage>);

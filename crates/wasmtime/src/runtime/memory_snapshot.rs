@@ -26,20 +26,23 @@ impl Memory {
 }
 
 impl Memory {
-    /// The baseline of the copy-on-write mapping that instantiation made of
-    /// this memory's module data, or `None` when instantiation made no
-    /// mapping, for example with copy-on-write initialization off or for a
-    /// memory whose size is not a multiple of the host page size. With
-    /// `None`, instantiation wrote the active data segments into the memory.
+    /// The baseline of the copy-on-write mapping of this memory's module
+    /// data: the module's data image, which holds the bytes that the active
+    /// data segments give a zeroed memory and which instantiation maps
+    /// copy-on-write. `None` means that the module has no image, for example
+    /// with copy-on-write initialization off, and that instantiation wrote
+    /// the active data segments into the memory.
     ///
-    /// The image is not the current contents of the memory. Every page
-    /// outside the image is zero in the baseline. A consumer that wants the
-    /// contents must overlay every write after the mapping: the writes of
-    /// instantiation (data segments that the image does not hold), of the
-    /// host, and of the guest. A later [`Memory::snapshot_map_image`] remap
-    /// of the memory is not reflected: the result stays the module's image.
-    /// The image belongs to the module and keeps its bytes alive after the
-    /// store, the module and the engine are dropped.
+    /// The result depends only on the module, not on the current state of
+    /// the memory: a growth that moves the memory (and copies every page), a
+    /// start function, or a later [`Memory::snapshot_map_image`] remap does
+    /// not change it. It is not the current contents of the memory. Every
+    /// page outside the image is zero in the baseline. A consumer that wants
+    /// the contents must overlay every write after instantiation: the writes
+    /// of instantiation itself, of the host, and of the guest, including the
+    /// copy that a moving growth makes. The image belongs to the module and
+    /// keeps its bytes alive after the store, the module and the engine are
+    /// dropped.
     ///
     /// # Panics
     ///

@@ -1263,9 +1263,11 @@ const DATA_IMAGE: &str = r#"
     (data (i32.const 65536) "ABC")
     (func (export "mutate")
       (i32.store8 (i32.const 65536) (i32.const 0x58))
-      (i32.store8 (i32.const 65540) (i32.const 0x59))))
+      (i32.store8 (i32.const 65540) (i32.const 0x59)))
+    (func (export "grow") (drop (memory.grow (i32.const 1)))))
   (core instance $i (instantiate $m))
-  (func (export "mutate") (canon lift (core func $i "mutate"))))
+  (func (export "mutate") (canon lift (core func $i "mutate")))
+  (func (export "grow") (canon lift (core func $i "grow"))))
 "#;
 
 #[test]
@@ -1304,5 +1306,54 @@ fn the_data_image_is_the_baseline_of_the_module_mapping_and_outlives_its_engine(
         );
         assert!(image.bytes()[3..].iter().all(|byte| *byte == 0));
     }
+    Ok(())
+}
+
+#[test]
+fn the_data_image_stays_the_module_baseline_after_a_moving_growth_and_a_remap() -> Result<()> {
+    // A reservation of exactly the initial two pages, with no room to grow,
+    // makes the first growth move the memory.
+    let mut config = Config::new();
+    config
+        .memory_reservation(2 * 65536)
+        .memory_reservation_for_growth(0)
+        .memory_guard_size(0)
+        .memory_may_move(true);
+    let engine = Engine::new(&config)?;
+    let component = Component::new(&engine, DATA_IMAGE)?;
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+    let core = instance.snapshot_core_instances(&mut store).remove(0);
+    let memory = core.snapshot_memories(&mut store).remove(0).1;
+    let baseline = |store: &Store<()>| -> Result<(usize, Vec<u8>)> {
+        let image = memory
+            .snapshot_data_image(store)?
+            .expect("the module's data image");
+        Ok((image.offset(), image.bytes()[..4].to_vec()))
+    };
+    let expected = (65536, b"ABC\0".to_vec());
+    assert_eq!(baseline(&store)?, expected);
+
+    instance
+        .get_typed_func::<(), ()>(&mut store, "mutate")?
+        .call(&mut store, ())?;
+    let before = memory.data_ptr(&store);
+    instance
+        .get_typed_func::<(), ()>(&mut store, "grow")?
+        .call(&mut store, ())?;
+    assert_ne!(
+        memory.data_ptr(&store),
+        before,
+        "the growth moved the memory"
+    );
+    assert_eq!(memory.data_size(&store), 3 * 65536);
+    assert_eq!(&memory.data(&store)[65536..65541], b"XBC\0Y");
+    assert_eq!(baseline(&store)?, expected, "after a moving growth");
+
+    let mut contents = memory.data(&store).to_vec();
+    contents[65536] = b'Z';
+    memory.snapshot_map_image(&mut store, &MemoryImage::new(contents)?)?;
+    assert_eq!(memory.data(&store)[65536], b'Z');
+    assert_eq!(baseline(&store)?, expected, "after a remap");
     Ok(())
 }
