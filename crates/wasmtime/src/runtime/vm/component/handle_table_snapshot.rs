@@ -191,17 +191,31 @@ pub enum AsyncSlot {
 #[cfg(feature = "component-model-async")]
 pub const RESERVED_REP: u32 = u32::MAX;
 
+/// A table that [`HandleTable::export_suspended`] exported.
+#[cfg(feature = "component-model-async")]
+pub struct SuspendedTable {
+    /// The head of the free list.
+    pub next: u32,
+    pub slots: TryVec<SlotImage>,
+    /// The async handles, whose slots are exported as free.
+    pub handles: TryVec<(u32, AsyncSlot)>,
+    /// The `own` handles that are lent out, with the number of lends. Their
+    /// slots do not show it, so the caller has to account for each lend.
+    pub lent: TryVec<(u32, u32)>,
+}
+
 #[cfg(feature = "component-model-async")]
 impl HandleTable {
     /// Like [`HandleTable::export`] for a table that also holds host
-    /// subtasks, waitable sets and stream ends. It returns those by guest
-    /// handle, and exports their slots as free slots at the start of the free
-    /// list. [`HandleTable::insert_async`] puts them back, after which the
-    /// free list has its original order.
-    pub fn export_suspended(&self) -> Result<(u32, TryVec<SlotImage>, TryVec<(u32, AsyncSlot)>)> {
+    /// subtasks, waitable sets, stream ends and lent `own` handles. It returns
+    /// the async ones by guest handle, and exports their slots as free slots at
+    /// the start of the free list. [`HandleTable::insert_async`] puts them
+    /// back, after which the free list has its original order.
+    pub fn export_suspended(&self) -> Result<SuspendedTable> {
         let mut next = self.next;
         let mut slots = TryVec::new();
         let mut handles = TryVec::new();
+        let mut lent = TryVec::new();
         for (i, slot) in self.slots.iter().enumerate() {
             let handle = match slot {
                 Slot::HostTask { rep } => AsyncSlot::HostTask { rep: *rep },
@@ -219,6 +233,17 @@ impl HandleTable {
                         TransmitLocalState::Busy => TransmitLocalState::Busy,
                     },
                 },
+                Slot::ResourceOwn {
+                    resource: TypedResource::Component { ty, rep },
+                    lend_count,
+                } if *lend_count != 0 => {
+                    lent.push((u32::try_from(i + 1)?, *lend_count))?;
+                    slots.push(SlotImage::Own {
+                        ty: ty.as_u32(),
+                        rep: *rep,
+                    })?;
+                    continue;
+                }
                 other => {
                     slots.push(slot_image(i + 1, other)?)?;
                     continue;
@@ -230,7 +255,25 @@ impl HandleTable {
                 next: mem::replace(&mut next, index),
             })?;
         }
-        Ok((next, slots, handles))
+        Ok(SuspendedTable {
+            next,
+            slots,
+            handles,
+            lent,
+        })
+    }
+
+    /// Returns the resource table type of `handle`, or `None` if it does not
+    /// name an `own` handle.
+    pub fn own_type(&self, handle: u32) -> Option<u32> {
+        let index = self.handle_index_to_table_index(handle)?;
+        match self.slots.get(index)? {
+            Slot::ResourceOwn {
+                resource: TypedResource::Component { ty, .. },
+                ..
+            } => Some(ty.as_u32()),
+            _ => None,
+        }
     }
 
     /// Whether `handle` names a free slot of this table.

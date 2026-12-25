@@ -1371,8 +1371,8 @@ mod suspended {
         TypedFuncCallConcurrent,
     };
     use wasmtime::snapshot::{
-        CallImage, HandleTablesImage, ReissuedCall, StreamReadImage, SuspendedImage,
-        SuspendedLocals, WaitableSetImage,
+        CallImage, HandleSlot, HandleTablesImage, LendImage, ReissuedCall, StreamReadImage,
+        SuspendedImage, SuspendedLocals, WaitableSetImage,
     };
     use wasmtime::{AsContextMut, Config, Engine, Result, Store, Trap, bail};
 
@@ -1394,9 +1394,8 @@ mod suspended {
     ///   does, and returns the code of the event. `wake(id, _)` waits for host
     ///   call `id`, writes one item into that stream, and returns 1. It traps if
     ///   nothing reads.
-    /// * `stream`, `future` and `lend` wait for host call `id` while they hold a
-    ///   stream of the host, a future of the host, or while the call borrows a
-    ///   handle.
+    /// * `stream` and `future` wait for host call `id` while they hold a stream or
+    ///   a future of the host.
     /// * `block(id, _)` makes a synchronous call of the host.
     /// * `spoil(id, _)` waits for host call `id`, drops the waitable set of the
     ///   second task of the instance, and returns 1.
@@ -1412,9 +1411,6 @@ mod suspended {
   (import "call" (func $call (type $calls)))
   (import "open-stream" (func $open-stream (result (stream u8))))
   (import "open-future" (func $open-future (result (future u8))))
-  (import "r" (type $r (sub resource)))
-  (import "make" (func $make (result (own $r))))
-  (import "use" (func $use async (param "r" (borrow $r)) (result u32)))
   (import "mark" (func $mark (param "context" u32) (result u32)))
   (type $bytes (stream u8))
   (type $unit (stream))
@@ -1422,10 +1418,8 @@ mod suspended {
   (core instance $memory (instantiate $memory))
   (core func $call-async (canon lower (func $call) async (memory (core memory $memory "mem"))))
   (core func $call-sync (canon lower (func $call)))
-  (core func $use-async (canon lower (func $use) async (memory (core memory $memory "mem"))))
   (core func $open-stream (canon lower (func $open-stream)))
   (core func $open-future (canon lower (func $open-future)))
-  (core func $make (canon lower (func $make)))
   (core func $mark (canon lower (func $mark)))
   (core func $return (canon task.return (result u32)))
   (core func $set.new (canon waitable-set.new))
@@ -1451,10 +1445,8 @@ mod suspended {
     (import "" "mem" (memory 1))
     (import "" "call-async" (func $call-async (param i32 i32) (result i32)))
     (import "" "call-sync" (func $call-sync (param i32) (result i32)))
-    (import "" "use-async" (func $use-async (param i32 i32) (result i32)))
     (import "" "open-stream" (func $open-stream (result i32)))
     (import "" "open-future" (func $open-future (result i32)))
-    (import "" "make" (func $make (result i32)))
     (import "" "mark" (func $mark (param i32) (result i32)))
     (import "" "return" (func $return (param i32)))
     (import "" "set.new" (func $set.new (result i32)))
@@ -1633,9 +1625,6 @@ mod suspended {
     (func (export "future") (param $id i32) (param i32) (result i32)
       (drop (call $open-future))
       (call $start (local.get $id) (i32.const 1)))
-    (func (export "lend") (param $id i32) (param i32) (result i32)
-      (drop (call $pending (call $use-async (call $make) (i32.const 400))))
-      (call $start (local.get $id) (i32.const 1)))
     (func (export "block") (param $id i32) (param i32) (result i32)
       (call $return (call $call-sync (local.get $id)))
       (i32.const 0))
@@ -1676,10 +1665,8 @@ mod suspended {
     (export "mem" (memory $memory "mem"))
     (export "call-async" (func $call-async))
     (export "call-sync" (func $call-sync))
-    (export "use-async" (func $use-async))
     (export "open-stream" (func $open-stream))
     (export "open-future" (func $open-future))
-    (export "make" (func $make))
     (export "mark" (func $mark))
     (export "return" (func $return))
     (export "set.new" (func $set.new))
@@ -1722,8 +1709,6 @@ mod suspended {
     (canon lift (core func $i "stream") async (callback (core func $i "run-cb"))))
   (func (export "future") (type $f)
     (canon lift (core func $i "future") async (callback (core func $i "run-cb"))))
-  (func (export "lend") (type $f)
-    (canon lift (core func $i "lend") async (callback (core func $i "run-cb"))))
   (func (export "block") (type $f)
     (canon lift (core func $i "block") async (callback (core func $i "run-cb"))))
   (func (export "spoil") (type $f)
@@ -1737,10 +1722,15 @@ mod suspended {
 "#;
 
     struct HostR;
+    struct HostQ;
 
-    /// The host calls of a store in the order the guest made them.
+    /// The host calls of a store in the order the guest made them, and the
+    /// representations of the resources that it dropped.
     #[derive(Clone, Default)]
-    struct Host(Arc<Mutex<Vec<(u32, Option<oneshot::Sender<u32>>)>>>);
+    struct Host(
+        Arc<Mutex<Vec<(u32, Option<oneshot::Sender<u32>>)>>>,
+        Arc<Mutex<Vec<u32>>>,
+    );
 
     impl Host {
         async fn call(self, id: u32) -> Result<(u32,)> {
@@ -1753,10 +1743,13 @@ mod suspended {
             self.0.lock().unwrap().iter().map(|(id, _)| *id).collect()
         }
 
-        /// Completes call `id`.
+        /// Completes the first pending call `id`.
         fn complete(&self, id: u32, result: u32) {
             let mut calls = self.0.lock().unwrap();
-            let (_, tx) = calls.iter_mut().find(|(other, _)| *other == id).unwrap();
+            let (_, tx) = calls
+                .iter_mut()
+                .find(|(other, tx)| *other == id && tx.is_some())
+                .unwrap();
             tx.take().unwrap().send(result).unwrap();
         }
     }
@@ -1776,11 +1769,25 @@ mod suspended {
                 wasmtime::error::Ok(1u8)
             })?,))
         })?;
-        root.resource("r", ResourceType::host::<HostR>(), |_, _| Ok(()))?;
-        root.func_wrap("make", |_, (): ()| Ok((Resource::<HostR>::new_own(5),)))?;
+        let dropped = host.1.clone();
+        root.resource("r", ResourceType::host::<HostR>(), move |_, rep| {
+            dropped.lock().unwrap().push(rep);
+            Ok(())
+        })?;
+        root.resource("q", ResourceType::host::<HostQ>(), |_, _| Ok(()))?;
+        root.func_wrap("open", |_, (rep,): (u32,)| {
+            Ok((Resource::<HostR>::new_own(rep),))
+        })?;
+        root.func_wrap("look", |_, _: (Resource<HostR>,)| Ok(()))?;
+        root.func_wrap("open-q", |_, (): ()| Ok((Resource::<HostQ>::new_own(5),)))?;
         let calls = host.clone();
-        root.func_wrap_concurrent("use", move |_: &Accessor<()>, _: (Resource<HostR>,)| {
-            Box::pin(calls.clone().call(999))
+        root.func_wrap_concurrent("get", move |_: &Accessor<()>, (r,): (Resource<HostR>,)| {
+            Box::pin(calls.clone().call(r.rep()))
+        })?;
+        type Two = (Resource<HostR>, Resource<HostR>);
+        let calls = host.clone();
+        root.func_wrap_concurrent("both", move |_: &Accessor<()>, (r, _): Two| {
+            Box::pin(calls.clone().call(r.rep()))
         })?;
         root.func_wrap("mark", |mut store, (context,): (u32,)| {
             if context != 0 {
@@ -2614,19 +2621,16 @@ mod suspended {
   (import "call" (func $call (type $calls)))
   (import "open-stream" (func $open-stream (result (stream u8))))
   (import "open-future" (func $open-future (result (future u8))))
-  (import "r" (type $r (sub resource)))
-  (import "make" (func $make (result (own $r))))
-  (import "use" (func $use async (param "r" (borrow $r)) (result u32)))
   (import "mark" (func $mark (param "context" u32) (result u32)))
   {GUEST}
   (instance $a (instantiate $guest
     (with "call" (func $call)) (with "open-stream" (func $open-stream))
-    (with "open-future" (func $open-future)) (with "r" (type $r))
-    (with "make" (func $make)) (with "use" (func $use)) (with "mark" (func $mark))))
+    (with "open-future" (func $open-future))
+    (with "mark" (func $mark))))
   (instance $b (instantiate $guest
     (with "call" (func $call)) (with "open-stream" (func $open-stream))
-    (with "open-future" (func $open-future)) (with "r" (type $r))
-    (with "make" (func $make)) (with "use" (func $use)) (with "mark" (func $mark))))
+    (with "open-future" (func $open-future))
+    (with "mark" (func $mark))))
   (export "run-a" (func $a "run"))
   (export "run-b" (func $b "run")))
 "#
@@ -2897,7 +2901,6 @@ mod suspended {
             ("block", "do_not_enter"),
             ("stream", "is in the host"),
             ("future", "future end"),
-            ("lend", "lent out"),
         ] {
             let mut agent = Agent::new(&component).await?;
             let call = agent.start(export, 50, 0)?;
@@ -2908,6 +2911,634 @@ mod suspended {
             agent.complete(50, 6).await?;
             let result = agent.finish(call).await?;
             assert_eq!(result, if export == "early" { 7 } else { 6 }, "{export}");
+        }
+        Ok(())
+    }
+
+    /// Each export but `drop` opens the resource `rep`, keeps its handle at
+    /// address 0, and makes calls that borrow it. A handle of another type is
+    /// at address 8.
+    ///
+    /// * `get(rep, _)` makes one call.
+    /// * `both(rep, _)` makes one call that also borrows the resource `rep + 1`,
+    ///   whose handle is at address 4.
+    /// * `same(rep, _)` makes one call that borrows the handle twice.
+    /// * `twice(rep, _)` makes two calls.
+    /// * `cancel(rep, id)` waits for host call `id`, cancels a call that borrows
+    ///   the handle, drops the handle, and returns the status of the
+    ///   cancellation.
+    /// * `leave(rep, id)` waits for host call `id` and returns while a call that
+    ///   borrows the handle is pending.
+    /// * `forward(r, rep)` makes one call that borrows the handle and its
+    ///   argument `r`, and drops `r`. Before that, it lends `r` to a call that
+    ///   returns at once.
+    /// * `look(r, rep)` lends its argument `r` to a call that returns at once,
+    ///   drops `r`, and then is `get(rep, _)`.
+    /// * `drop(address, _)` drops the handle at `address`.
+    /// * `fill(n, _)` opens `n` more resources.
+    ///
+    /// The first four, `forward` and `look` return 10 times the result of the
+    /// first call plus the one of the second.
+    const BORROWS: &str = r#"
+(component $borrows
+  (import "call" (func $call async (param "id" u32) (result u32)))
+  (import "r" (type $r (sub resource)))
+  (import "q" (type $q (sub resource)))
+  (import "open" (func $open (param "rep" u32) (result (own $r))))
+  (import "open-q" (func $open-q (result (own $q))))
+  (import "look" (func $look (param "r" (borrow $r))))
+  (import "get" (func $get async (param "r" (borrow $r)) (result u32)))
+  (import "both" (func $both async (param "a" (borrow $r)) (param "b" (borrow $r)) (result u32)))
+  (core module $memory (memory (export "mem") 1))
+  (core instance $memory (instantiate $memory))
+  (core func $call (canon lower (func $call) async (memory (core memory $memory "mem"))))
+  (core func $get (canon lower (func $get) async (memory (core memory $memory "mem"))))
+  (core func $both (canon lower (func $both) async (memory (core memory $memory "mem"))))
+  (core func $open (canon lower (func $open)))
+  (core func $open-q (canon lower (func $open-q)))
+  (core func $look (canon lower (func $look)))
+  (core func $drop (canon resource.drop $r))
+  (core func $return (canon task.return (result u32)))
+  (core func $set.new (canon waitable-set.new))
+  (core func $set.drop (canon waitable-set.drop))
+  (core func $join (canon waitable.join))
+  (core func $subtask.drop (canon subtask.drop))
+  (core func $subtask.cancel (canon subtask.cancel))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "call" (func $call (param i32 i32) (result i32)))
+    (import "" "get" (func $get (param i32 i32) (result i32)))
+    (import "" "both" (func $both (param i32 i32 i32) (result i32)))
+    (import "" "open" (func $open (param i32) (result i32)))
+    (import "" "open-q" (func $open-q (result i32)))
+    (import "" "look" (func $look (param i32)))
+    (import "" "drop" (func $drop (param i32)))
+    (import "" "return" (func $return (param i32)))
+    (import "" "set.new" (func $set.new (result i32)))
+    (import "" "set.drop" (func $set.drop (param i32)))
+    (import "" "join" (func $join (param i32 i32)))
+    (import "" "subtask.drop" (func $subtask.drop (param i32)))
+    (import "" "subtask.cancel" (func $subtask.cancel (param i32) (result i32)))
+
+    ;; Addresses from 12: the set, the number of pending calls, the subtask to
+    ;; cancel, and the two results.
+    (func $init (param $rep i32) (result i32)
+      (i32.store (i32.const 0) (call $open (local.get $rep)))
+      (i32.store (i32.const 8) (call $open-q))
+      (i32.store (i32.const 12) (call $set.new))
+      (i32.load (i32.const 0)))
+    (func $subtask (param $status i32) (result i32)
+      (if (i32.ne (i32.and (local.get $status) (i32.const 15)) (i32.const 1))
+        (then unreachable))
+      (i32.shr_u (local.get $status) (i32.const 4)))
+    ;; Waits for the call with `status` too.
+    (func $wait (param $status i32) (result i32)
+      (call $join (call $subtask (local.get $status)) (i32.load (i32.const 12)))
+      (i32.store (i32.const 16) (i32.add (i32.load (i32.const 16)) (i32.const 1)))
+      (i32.or (i32.shl (i32.load (i32.const 12)) (i32.const 4)) (i32.const 2)))
+
+    (func (export "get") (param i32 i32) (result i32)
+      (call $wait (call $get (call $init (local.get 0)) (i32.const 24))))
+    (func (export "both") (param i32 i32) (result i32)
+      (drop (call $init (local.get 0)))
+      (i32.store (i32.const 4) (call $open (i32.add (local.get 0) (i32.const 1))))
+      (call $wait
+        (call $both (i32.load (i32.const 0)) (i32.load (i32.const 4)) (i32.const 24))))
+    (func (export "same") (param i32 i32) (result i32)
+      (drop (call $init (local.get 0)))
+      (call $wait
+        (call $both (i32.load (i32.const 0)) (i32.load (i32.const 0)) (i32.const 24))))
+    (func (export "twice") (param i32 i32) (result i32)
+      (drop (call $wait (call $get (call $init (local.get 0)) (i32.const 24))))
+      (call $wait (call $get (i32.load (i32.const 0)) (i32.const 28))))
+    (func (export "wait-cb") (param i32 i32 i32) (result i32)
+      (call $subtask.drop (local.get 1))
+      (i32.store (i32.const 16) (i32.sub (i32.load (i32.const 16)) (i32.const 1)))
+      (if (i32.load (i32.const 16))
+        (then
+          (return (i32.or (i32.shl (i32.load (i32.const 12)) (i32.const 4)) (i32.const 2)))))
+      (call $set.drop (i32.load (i32.const 12)))
+      (call $return
+        (i32.add
+          (i32.mul (i32.load (i32.const 24)) (i32.const 10))
+          (i32.load (i32.const 28))))
+      (i32.const 0))
+
+    (func (export "cancel") (param i32 i32) (result i32)
+      (i32.store (i32.const 20)
+        (call $subtask (call $get (call $init (local.get 0)) (i32.const 24))))
+      (call $wait (call $call (local.get 1) (i32.const 28))))
+    (func (export "cancel-cb") (param i32 i32 i32) (result i32)
+      (local $status i32)
+      (local.set $status (call $subtask.cancel (i32.load (i32.const 20))))
+      (call $drop (i32.load (i32.const 0)))
+      (call $subtask.drop (i32.load (i32.const 20)))
+      (call $subtask.drop (local.get 1))
+      (call $set.drop (i32.load (i32.const 12)))
+      (call $return (local.get $status))
+      (i32.const 0))
+
+    (func (export "forward") (param $r i32) (param $rep i32) (result i32)
+      (local $status i32)
+      (call $look (local.get $r))
+      (local.set $status
+        (call $both (call $init (local.get $rep)) (local.get $r) (i32.const 24)))
+      (call $drop (local.get $r))
+      (call $wait (local.get $status)))
+    (func (export "look") (param $r i32) (param $rep i32) (result i32)
+      (call $look (local.get $r))
+      (call $drop (local.get $r))
+      (call $wait (call $get (call $init (local.get $rep)) (i32.const 24))))
+    (func (export "fill") (param i32 i32) (result i32)
+      (loop $again
+        (if (local.get 0)
+          (then
+            (drop (call $open (i32.const 0)))
+            (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+            (br $again))))
+      (call $return (i32.const 1))
+      (i32.const 0))
+
+    (func (export "leave") (param i32 i32) (result i32)
+      (drop (call $subtask (call $get (call $init (local.get 0)) (i32.const 24))))
+      (call $wait (call $call (local.get 1) (i32.const 28))))
+    (func (export "leave-cb") (param i32 i32 i32) (result i32)
+      (call $return (i32.const 1))
+      (i32.const 0))
+    (func (export "drop") (param i32 i32) (result i32)
+      (call $drop (i32.load (local.get 0)))
+      (call $return (i32.const 1))
+      (i32.const 0)))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "mem" (memory $memory "mem"))
+    (export "call" (func $call))
+    (export "get" (func $get))
+    (export "both" (func $both))
+    (export "open" (func $open))
+    (export "open-q" (func $open-q))
+    (export "look" (func $look))
+    (export "drop" (func $drop))
+    (export "return" (func $return))
+    (export "set.new" (func $set.new))
+    (export "set.drop" (func $set.drop))
+    (export "join" (func $join))
+    (export "subtask.drop" (func $subtask.drop))
+    (export "subtask.cancel" (func $subtask.cancel))))))
+  (type $f (func async (param "id" u32) (param "n" u32) (result u32)))
+  (func (export "get") (type $f)
+    (canon lift (core func $i "get") async (callback (core func $i "wait-cb"))))
+  (func (export "both") (type $f)
+    (canon lift (core func $i "both") async (callback (core func $i "wait-cb"))))
+  (func (export "same") (type $f)
+    (canon lift (core func $i "same") async (callback (core func $i "wait-cb"))))
+  (func (export "twice") (type $f)
+    (canon lift (core func $i "twice") async (callback (core func $i "wait-cb"))))
+  (func (export "cancel") (type $f)
+    (canon lift (core func $i "cancel") async (callback (core func $i "cancel-cb"))))
+  (func (export "leave") (type $f)
+    (canon lift (core func $i "leave") async (callback (core func $i "leave-cb"))))
+  (func (export "forward") async (param "r" (borrow $r)) (param "rep" u32) (result u32)
+    (canon lift (core func $i "forward") async (callback (core func $i "wait-cb"))))
+  (func (export "look") async (param "r" (borrow $r)) (param "rep" u32) (result u32)
+    (canon lift (core func $i "look") async (callback (core func $i "wait-cb"))))
+  (func (export "fill") (type $f)
+    (canon lift (core func $i "fill") async (callback (core func $i "wait-cb"))))
+  (func (export "drop") (type $f)
+    (canon lift (core func $i "drop") async (callback (core func $i "wait-cb")))))
+"#;
+
+    /// The word at `address` in the memory of [`BORROWS`].
+    fn word(image: &Image, address: usize) -> u32 {
+        let mut memories = image.core.iter().flat_map(|core| &core.memories);
+        let bytes = &memories.next().unwrap().1;
+        u32::from_le_bytes(bytes[address..][..4].try_into().unwrap())
+    }
+
+    /// Restores an image of [`BORROWS`] with resources whose representations
+    /// are higher by `offset`, and calls with the ids 0, 1, and so on.
+    async fn restore_borrows(component: &Component, image: &Image, offset: u32) -> Result<Agent> {
+        let mut agent = Agent::new(component).await?;
+        super::restore(&mut agent.store, &agent.instance, &image.core, Mode::Cow)?;
+        agent
+            .instance
+            .restore_handle_tables(&mut agent.store, &image.handles, |handle| {
+                Ok(handle.rep + offset)
+            })?;
+        let calls = (0..).zip(&image.tasks.calls);
+        let calls = calls.map(|(id, call)| agent.reissue(call, id)).collect();
+        agent.restore_tasks(image, calls)?;
+        Ok(agent)
+    }
+
+    #[tokio::test]
+    async fn a_restored_call_borrows_its_handles_until_it_completes() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        // The addresses of the handles that each call borrows, and the result.
+        let cases: [(&str, &[&[usize]], u32); 4] = [
+            ("get", &[&[0]], 30),
+            ("both", &[&[0, 4]], 30),
+            ("same", &[&[0, 0]], 30),
+            ("twice", &[&[0], &[0]], 34),
+        ];
+        for (export, borrows, result) in cases {
+            let mut agent = Agent::new(&component).await?;
+            let original = agent.start(export, 7, 0)?;
+            agent.settle().await?;
+            let image = agent.capture()?;
+            let lends: Vec<Vec<u32>> = image.tasks.calls.iter().map(handles).collect();
+            let expected: Vec<Vec<u32>> = borrows
+                .iter()
+                .map(|call| call.iter().map(|a| word(&image, *a)).collect())
+                .collect();
+            assert_eq!(lends, expected, "{export}");
+
+            // The captured store goes on.
+            for value in 3..3 + borrows.len() as u32 {
+                agent.complete(7, value).await?;
+            }
+            assert_eq!(agent.finish(original).await?, result, "{export}");
+            let drop = agent.start("drop", 0, 0)?;
+            agent.finish(drop).await?;
+            assert_eq!(*agent.host.1.lock().unwrap(), [7], "{export}");
+
+            let mut copy = restore_borrows(&component, &image, 0).await?;
+            copy.start(export, 0, 0)?;
+            copy.settle().await?;
+            let again = copy.capture()?;
+            assert_eq!(again.handles, image.handles, "{export}");
+            assert_eq!(again.tasks, image.tasks, "{export}");
+
+            // A second generation, too, keeps the handle until the last call
+            // that borrows it has completed.
+            for image in [&image, &again] {
+                for address in [0, 4] {
+                    if !borrows[0].contains(&address) {
+                        continue;
+                    }
+                    for completed in 0..=borrows.len() as u32 {
+                        let mut agent = restore_borrows(&component, image, 100).await?;
+                        let call = agent.start(export, 0, 0)?;
+                        agent.settle().await?;
+                        for id in 0..completed {
+                            agent.complete(id, 3 + id).await?;
+                        }
+                        let drop = agent.start("drop", address as u32, 0)?;
+                        let dropped = agent.host.1.clone();
+                        if completed < borrows.len() as u32 {
+                            let error = agent.settle().await.unwrap_err();
+                            let error = format!("{error:#}");
+                            assert!(error.contains("while borrowed"), "{export}: {error}");
+                            assert!(dropped.lock().unwrap().is_empty(), "{export}");
+                            continue;
+                        }
+                        agent.finish(drop).await?;
+                        let rep = 107 + address as u32 / 4;
+                        assert_eq!(*dropped.lock().unwrap(), [rep], "{export}");
+                        assert_eq!(agent.finish(call).await?, result, "{export}");
+                        // The other handles are not lent out either.
+                        agent.instance.capture_handle_tables(&mut agent.store)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handles(call: &CallImage) -> Vec<u32> {
+        call.lends.iter().map(|lend| lend.handle).collect()
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_restored_call_returns_its_borrows() -> Result<()> {
+        const CANCELLED: u32 = 4;
+        let component = Component::new(&engine()?, BORROWS)?;
+        let mut agent = Agent::new(&component).await?;
+        let original = agent.start("cancel", 7, 50)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        let mut copy = restore_borrows(&component, &image, 100).await?;
+        let restored = copy.start("cancel", 0, 0)?;
+        copy.settle().await?;
+        for (mut agent, call, id, rep) in [(agent, original, 50, 7), (copy, restored, 1, 107)] {
+            assert!(agent.host.1.lock().unwrap().is_empty());
+            agent.complete(id, 0).await?;
+            assert_eq!(agent.finish(call).await?, CANCELLED);
+            assert_eq!(*agent.host.1.lock().unwrap(), [rep]);
+            agent.instance.capture_handle_tables(&mut agent.store)?;
+        }
+        Ok(())
+    }
+
+    /// The task that borrowed the handle is gone, so no image can hold the call.
+    #[tokio::test]
+    async fn a_borrow_of_an_exited_task_is_refused() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        let mut agent = Agent::new(&component).await?;
+        let call = agent.start("leave", 7, 50)?;
+        agent.settle().await?;
+        assert_eq!(handles(&agent.capture()?.tasks.calls[0]).len(), 1);
+        agent.complete(50, 0).await?;
+        assert_eq!(agent.finish(call).await?, 1);
+        let refusal = agent.refusal();
+        assert!(refusal.contains("a task that has exited"), "{refusal}");
+        let idle = agent.instance.capture_handle_tables(&mut agent.store);
+        assert!(idle.is_err());
+        Ok(())
+    }
+
+    /// The host lent the second resource of the call to the guest, which has
+    /// dropped its handle. Only the call itself still knows of that borrow.
+    #[tokio::test]
+    async fn a_call_that_forwards_a_borrow_is_refused() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        let mut agent = Agent::new(&component).await?;
+        let forward = agent
+            .instance
+            .get_typed_func::<(Resource<HostR>, u32), (u32,)>(&mut agent.store, "forward")?;
+        let call = forward.start_call_concurrent(&mut agent.store, (Resource::new_borrow(9), 7))?;
+        agent.settle().await?;
+        assert_eq!(agent.host.ids(), [7]);
+        let refusal = agent.refusal();
+        assert!(refusal.contains("through a borrow handle"), "{refusal}");
+
+        // The refusal ends with the call.
+        agent.complete(7, 3).await?;
+        let result = agent
+            .store
+            .run_concurrent(async |accessor| forward.finish_call_concurrent(accessor, call).await)
+            .await??;
+        assert_eq!(result, (30,));
+        agent.settle().await?;
+        assert!(agent.is_idle());
+        agent.start("get", 8, 0)?;
+        agent.settle().await?;
+        agent.capture()?;
+        Ok(())
+    }
+
+    /// The call that got the borrow has ended, and the pending one borrows a
+    /// handle of the guest only.
+    #[tokio::test]
+    async fn a_borrow_that_an_ended_call_forwarded_does_not_prevent_a_capture() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        let mut agent = Agent::new(&component).await?;
+        let look = agent
+            .instance
+            .get_typed_func::<(Resource<HostR>, u32), (u32,)>(&mut agent.store, "look")?;
+        let call = look.start_call_concurrent(&mut agent.store, (Resource::new_borrow(9), 7))?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        assert_eq!(handles(&image.tasks.calls[0]), [word(&image, 0)]);
+        agent.complete(7, 3).await?;
+        let result = agent
+            .store
+            .run_concurrent(async |accessor| look.finish_call_concurrent(accessor, call).await)
+            .await??;
+        assert_eq!(result, (30,));
+        Ok(())
+    }
+
+    /// Asserts that the store has room for exactly `free` more handles.
+    async fn assert_free(mut agent: Agent, n: u32, free: u32) -> Result<()> {
+        // The thread of the call has a handle too.
+        let filled = match agent.start("fill", n, 0) {
+            Ok(call) => agent.finish(call).await.map(drop),
+            Err(error) => Err(error),
+        };
+        match filled {
+            Ok(()) => assert!(
+                n < free,
+                "{n} resources fit, but only {free} handles are free"
+            ),
+            Err(error) => {
+                let error = format!("{error:#}");
+                assert!(error.contains("store handle limit exceeded"), "{error}");
+                assert!(n >= free, "{n} resources do not fit in {free} free handles");
+            }
+        }
+        Ok(())
+    }
+
+    /// A lend counts as a handle of the store.
+    #[tokio::test]
+    async fn a_restore_at_the_handle_limit_gives_back_exactly_its_lends() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        // The live handles of the image, and the free ones after the calls with
+        // these ids have completed. Each task has a thread and a set, and
+        // leaves its resources behind; `cancel` drops the one that it lent.
+        let cases: [(&str, usize, &[(&[u32], u32)]); 3] = [
+            // 3 resources, 1 call, 2 lends
+            ("both", 3 + 2 + 1 + 2, &[(&[], 0), (&[0], 5)]),
+            // 2 resources, 2 calls, 2 lends
+            ("twice", 2 + 2 + 2 + 2, &[(&[], 0), (&[0], 2), (&[0, 1], 6)]),
+            // 2 resources, 2 calls, 1 lend
+            ("cancel", 2 + 2 + 2 + 1, &[(&[], 0), (&[1], 6)]),
+        ];
+        for (export, live, stages) in cases {
+            let mut agent = Agent::new(&component).await?;
+            agent.start(export, 7, 50)?;
+            agent.settle().await?;
+            let mut image = agent.capture()?;
+            for _generation in 0..2 {
+                let restore = async |limit| -> Result<Agent> {
+                    let mut agent = Agent::without_tasks(&component, &image).await?;
+                    agent.store.set_max_component_handles(limit);
+                    let calls = (0..).zip(&image.tasks.calls);
+                    let calls = calls.map(|(id, call)| agent.reissue(call, id)).collect();
+                    agent.restore_tasks(&image, calls)?;
+                    agent.start(export, 0, 0)?;
+                    agent.settle().await?;
+                    Ok(agent)
+                };
+                assert!(restore(live - 1).await.is_err(), "{export}");
+                for (completed, free) in stages {
+                    for n in [free.saturating_sub(1), *free] {
+                        let mut agent = restore(live).await?;
+                        for id in *completed {
+                            agent.complete(*id, 1).await?;
+                        }
+                        assert_free(agent, n, *free).await?;
+                    }
+                }
+                let again = restore(live).await?.capture()?;
+                assert_eq!(again.handles, image.handles, "{export}");
+                assert_eq!(again.tasks, image.tasks, "{export}");
+                image = again;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first call is ready and has its lend when the second one cannot
+    /// lend the handle.
+    #[tokio::test]
+    async fn a_failed_lend_poisons_the_store_before_the_guest_runs() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        let mut agent = Agent::new(&component).await?;
+        agent.start("twice", 7, 0)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+
+        let mut agent = Agent::without_tasks(&component, &image).await?;
+        let first = image.tasks.calls[0].reissue(&mut agent.store, ready(Ok((5u32,))));
+        let host = agent.host.clone();
+        let second = image.tasks.calls[1].reissue_concurrent(
+            &mut agent.store,
+            |mut store| {
+                store.set_max_component_handles(1);
+                Ok(())
+            },
+            move |_: &Accessor<()>| Box::pin(host.call(1)),
+        );
+        agent.restore_tasks(&image, vec![first, second])?;
+        agent.start("twice", 0, 0)?;
+        let error = format!("{:#}", agent.settle().await.unwrap_err());
+        assert!(error.contains("cannot lend resource"), "{error}");
+        assert!(agent.refusal().contains("poisoned"));
+        assert!(agent.start("drop", 0, 0).is_err());
+        assert!(agent.host.ids().is_empty());
+        // A callback would have changed the number of pending calls.
+        let memory = |state: &[super::CoreState]| {
+            let mut memories = state.iter().flat_map(|core| core.memories.clone());
+            memories.next().unwrap()
+        };
+        let now = capture(&mut agent.store, &agent.instance);
+        assert!(memory(&now) == memory(&image.core));
+        let dropped = agent.host.1.clone();
+        drop(agent);
+        assert!(dropped.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    /// The end of a call that is ready at once gives back its own lend only.
+    #[tokio::test]
+    async fn a_ready_call_leaves_the_lend_of_a_pending_one() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        let mut agent = Agent::new(&component).await?;
+        agent.start("twice", 7, 0)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        for complete in [false, true] {
+            let mut agent = Agent::without_tasks(&component, &image).await?;
+            let calls = vec![
+                image.tasks.calls[0].reissue(&mut agent.store, ready(Ok((5u32,)))),
+                agent.reissue(&image.tasks.calls[1], 1),
+            ];
+            agent.restore_tasks(&image, calls)?;
+            let call = agent.start("twice", 0, 0)?;
+            agent.settle().await?;
+            assert_eq!(agent.capture()?.tasks.calls.len(), 1, "the first has ended");
+            if complete {
+                agent.complete(1, 4).await?;
+                assert_eq!(agent.finish(call).await?, 54);
+            }
+            agent.start("drop", 0, 0)?;
+            let result = agent.settle().await;
+            let dropped = agent.host.1.lock().unwrap().clone();
+            if complete {
+                result?;
+                assert_eq!(dropped, [7]);
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains("while borrowed"), "{error}");
+                assert!(dropped.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_sub_instances_lend_the_same_handle_index() -> Result<()> {
+        let with = r#"(with "call" (func $call)) (with "r" (type $r)) (with "q" (type $q))
+    (with "open" (func $open)) (with "open-q" (func $open-q))
+    (with "look" (func $look))
+    (with "get" (func $get)) (with "both" (func $both))"#;
+        let nested = format!(
+            r#"
+(component
+  (import "call" (func $call async (param "id" u32) (result u32)))
+  (import "r" (type $r (sub resource)))
+  (import "q" (type $q (sub resource)))
+  (import "open" (func $open (param "rep" u32) (result (own $r))))
+  (import "open-q" (func $open-q (result (own $q))))
+  (import "look" (func $look (param "r" (borrow $r))))
+  (import "get" (func $get async (param "r" (borrow $r)) (result u32)))
+  (import "both" (func $both async (param "a" (borrow $r)) (param "b" (borrow $r)) (result u32)))
+  {BORROWS}
+  (instance $a (instantiate $borrows {with}))
+  (instance $b (instantiate $borrows {with}))
+  (export "get-a" (func $a "get"))
+  (export "get-b" (func $b "get"))
+  (export "drop-a" (func $a "drop"))
+  (export "drop-b" (func $b "drop")))
+"#
+        );
+        let component = Component::new(&engine()?, nested)?;
+        let mut agent = Agent::new(&component).await?;
+        agent.start("get-a", 7, 0)?;
+        agent.start("get-b", 8, 0)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        let calls = &image.tasks.calls;
+        assert_eq!(handles(&calls[0]), handles(&calls[1]));
+        assert_ne!(calls[0].lends[0].table, calls[1].lends[0].table);
+
+        // Only one of the calls completes, so only its handle can be dropped.
+        for (done, pending, id) in [("a", "b", 0), ("b", "a", 1)] {
+            let mut agent = Agent::restore(&component, &image, &[0, 1]).await?;
+            agent.start("get-a", 0, 0)?;
+            agent.start("get-b", 0, 0)?;
+            agent.settle().await?;
+            let again = agent.capture()?;
+            assert_eq!(again.handles, image.handles);
+            assert_eq!(again.tasks, image.tasks);
+            agent.complete(id, 1).await?;
+            let call = agent.start(&format!("drop-{done}"), 0, 0)?;
+            agent.finish(call).await?;
+            assert_eq!(*agent.host.1.lock().unwrap(), [7 + id]);
+            agent.start(&format!("drop-{pending}"), 0, 0)?;
+            let error = format!("{:#}", agent.settle().await.unwrap_err());
+            assert!(error.contains("while borrowed"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrong_borrows_are_refused_before_anything_changes() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        let mut agent = Agent::new(&component).await?;
+        agent.start("both", 7, 0)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        let call = &image.tasks.calls[0];
+        let good = call.lends[1];
+        let other = word(&image, 8);
+        let HandleSlot::Own { table, .. } = image.handles.instances[0].slots[other as usize - 1]
+        else {
+            bail!("no handle of the other type");
+        };
+        assert_ne!(table, good.table);
+        let lend = |handle, table| vec![call.lends[0], LendImage { handle, table }];
+        let bad = [
+            ("handle 0", lend(0, good.table)),
+            ("a missing handle", lend(1000, good.table)),
+            ("the highest handle", lend(u32::MAX, good.table)),
+            ("a handle of another type", lend(other, good.table)),
+            ("another type", lend(good.handle, table)),
+            ("an unknown type", lend(good.handle, u32::MAX)),
+            ("a free slot", lend(call.handle, good.table)),
+            ("a waitable set", lend(call.set.unwrap(), good.table)),
+            ("more than the store can lend", vec![good; 200_000]),
+        ];
+        for (what, lends) in bad {
+            let mut agent = Agent::without_tasks(&component, &image).await?;
+            let mut wrong = image.tasks.clone();
+            wrong.calls[0].lends = lends;
+            assert!(restore_tasks(&mut agent, &wrong).is_err(), "{what}");
+            assert!(agent.is_idle(), "{what}");
+            let handles = agent.instance.capture_handle_tables(&mut agent.store)?;
+            assert_eq!(handles, image.handles, "{what}");
+            restore_tasks(&mut agent, &image.tasks)?;
         }
         Ok(())
     }

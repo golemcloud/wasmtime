@@ -33,11 +33,12 @@ use crate::component::concurrent::{
 use crate::component::snapshot::{HandleTablesImage, InstanceHandlesImage, handle_slots};
 use crate::component::{Accessor, ComponentNamedList, Func};
 use crate::store::StoreId;
-use crate::vm::component::{AsyncSlot, RESERVED_REP};
+use crate::vm::component::{AsyncSlot, CallContext, RESERVED_REP, TypedResourceIndex};
 use alloc::collections::{BTreeMap, BTreeSet};
 use wasmtime_environ::NUM_COMPONENT_CONTEXT_SLOTS;
 use wasmtime_environ::component::{
     CanonicalOptions, CanonicalOptionsDataModel, Export, ExportIndex, TypeFuncIndex,
+    TypeResourceTable, TypeResourceTableIndex,
 };
 
 /// The guest tasks of a component instance that wait in their async callback,
@@ -110,7 +111,7 @@ pub struct WaitableSetImage {
 /// An async-lowered host call that has not completed. The embedder puts it
 /// back in flight with [`CallImage::reissue`] or
 /// [`CallImage::reissue_concurrent`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallImage {
     /// The position in [`SuspendedImage::tasks`] of the task that made the
     /// call.
@@ -125,6 +126,27 @@ pub struct CallImage {
     pub options: u32,
     /// Where the result goes in linear memory, or 0 for a call without result.
     pub retptr: u32,
+    /// The `own` handles of the guest that the call borrows, such as the `self`
+    /// of a method, in the order in which it borrowed them. A handle that the
+    /// call borrows twice is in here twice.
+    ///
+    /// The reissued call borrows them again, so the guest cannot drop them
+    /// until it has completed. The host does not get the borrowed resources
+    /// again. The embedder finds them with the handles in
+    /// [`HandleTablesImage`], as it recreated them in
+    /// [`Instance::restore_handle_tables`].
+    pub lends: Vec<LendImage>,
+}
+
+/// An `own` handle that a pending host call borrows. The handle is in the same
+/// (sub)component instance as the task that made the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LendImage {
+    /// The guest handle.
+    pub handle: u32,
+    /// The component's resource table type of the handle, as in
+    /// [`HandleSlot::Own`](crate::component::snapshot::HandleSlot::Own).
+    pub table: u32,
 }
 
 /// A stream that has both ends in the same (sub)component instance and
@@ -320,9 +342,9 @@ impl CallImage {
         start: impl FnOnce(StoreContextMut<'_, T>, CallImage, Instance) -> Result<u32> + Send + 'static,
     ) -> ReissuedCall {
         let store = store.as_context_mut();
-        let call = *self;
+        let call = self.clone();
         ReissuedCall {
-            call,
+            call: call.clone(),
             store: store.0.id(),
             typecheck,
             start: {
@@ -363,6 +385,14 @@ fn start_call<T: 'static, R: ComponentNamedList + Lower + Send + Sync + 'static>
     let options = OptionsIndex::from_u32(call.options);
     let retptr = usize::try_from(call.retptr)?;
     let entered = store.0.host_task_create()?;
+    // The new host task is the scope of these, so its end returns the handles.
+    for lend in &call.lends {
+        let mut tables = store.0.component_resource_tables(Some(instance))?;
+        tables.resource_lift_borrow(TypedResourceIndex::Component {
+            index: lend.handle,
+            ty: TypeResourceTableIndex::from_u32(lend.table),
+        })?;
+    }
     let status = instance.first_poll(
         store.as_context_mut(),
         entered,
@@ -439,11 +469,15 @@ impl Instance {
     ///   than one thread, or has already returned its result;
     /// * two tasks wait on the same waitable set;
     /// * an event has not been delivered to the guest yet;
-    /// * a handle is lent out or borrowed, or is a future, a guest subtask, an
-    ///   error context, or a stream end that is not at rest or whose other end
-    ///   is not in the same (sub)component instance;
+    /// * a handle is borrowed, or is a future, a guest subtask, an error
+    ///   context, or a stream end that is not at rest or whose other end is not
+    ///   in the same (sub)component instance;
+    /// * an `own` handle is lent to anything but the pending host calls in the
+    ///   image;
     /// * a host call has completed or is cancelled but its handle still
-    ///   exists, or holds borrows;
+    ///   exists, holds a `borrow` handle, or borrows a resource of the host;
+    /// * a pending host call got a borrow that the guest itself had only
+    ///   borrowed, even if the guest has dropped its `borrow` handle since;
     /// * a pending host call or stream read was made by a task that has exited;
     /// * the context of a task was replaced or cleared while one of its host
     ///   calls was pending, because that call still has the old one.
@@ -485,20 +519,24 @@ impl Instance {
 
         let mut tables = Vec::new();
         let mut handles = Vec::new();
+        let mut lent = BTreeMap::new();
         for i in 0..instances {
             let index = RuntimeComponentInstanceIndex::from_u32(i);
             let state = store.instance_state(self.runtime_instance(index));
-            let (next_free, slots, held) = state
+            let table = state
                 .handle_table()
                 .export_suspended()
                 .with_context(|| format!("instance {i}"))?;
             tables.push(InstanceHandlesImage {
                 backpressure: state.concurrent_state().backpressure(),
-                next_free,
-                slots: handle_slots(&slots),
+                next_free: table.next,
+                slots: handle_slots(&table.slots),
             });
-            for (handle, slot) in held {
+            for (handle, slot) in table.handles {
                 handles.push(((i, handle), slot));
+            }
+            for (handle, count) in table.lent {
+                lent.insert((i, handle), count);
             }
         }
 
@@ -552,11 +590,13 @@ impl Instance {
 
         self.capture_streams(store, &handles, &sets, &positions, &mut image)?;
 
+        let component = self.id().get(store).component().clone();
         let state = store.concurrent_state_mut()?;
         let mut calls = Vec::new();
         for (place, slot) in &handles {
             if let AsyncSlot::HostTask { rep } = slot {
                 let call = state.capture_call(
+                    component.types(),
                     TableId::new(*rep),
                     *place,
                     &sets,
@@ -571,6 +611,7 @@ impl Instance {
             image.calls.push(call);
             locals.activities.push(activity);
         }
+        check_lends(&image, &lent)?;
 
         // Whatever the image does not hold is still in one of these two: a
         // thread that the guest started, a stream or future that the host
@@ -1091,8 +1132,12 @@ impl Instance {
 
         let limit = {
             let (_, counter) = self.id().get_mut_and_handle_counter(store);
-            let new =
-                image.tasks.len() + image.sets.len() + image.calls.len() + image.streams.len() * 2;
+            let lends: usize = image.calls.iter().map(|call| call.lends.len()).sum();
+            let new = image.tasks.len()
+                + image.sets.len()
+                + image.calls.len()
+                + lends
+                + image.streams.len() * 2;
             counter.check_replace_live(0, new)?;
             counter.limit()
         };
@@ -1136,6 +1181,20 @@ impl Instance {
             let instance = image_task(&image.tasks, call.task)?.instance;
             take(store, instance, call.handle)?;
             check_set(instance, call.set)?;
+            let rt = self.runtime_instance(RuntimeComponentInstanceIndex::from_u32(instance));
+            for lend in &call.lends {
+                ensure!(
+                    store
+                        .instance_state(rt)
+                        .handle_table()
+                        .own_type(lend.handle)
+                        == Some(lend.table),
+                    "instance {instance}: a call of the image borrows handle {}, which is not an \
+                     own handle of type {}",
+                    lend.handle,
+                    lend.table
+                );
+            }
             ensure!(
                 to_usize(call.ty) < types.functions_len(),
                 "the image has unknown function type {}",
@@ -1547,6 +1606,7 @@ impl ConcurrentState {
     /// together with its number and its activity in the store.
     fn capture_call(
         &mut self,
+        types: &ComponentTypes,
         id: TableId<HostTask>,
         place: GuestHandle,
         sets: &SetHandles,
@@ -1576,10 +1636,38 @@ impl ConcurrentState {
             matches!(state, HostTaskState::CalleeRunning(_)),
             "host call {handle} has completed or is cancelled"
         );
+        let CallContext {
+            lenders,
+            borrow_count,
+            forwards_borrow,
+        } = call_context;
         ensure!(
-            call_context.is_empty(),
+            *borrow_count == 0,
             "host call {handle} holds borrowed handles"
         );
+        ensure!(
+            !*forwards_borrow,
+            "host call {handle} borrows through a borrow handle"
+        );
+        let mut lends = Vec::new();
+        for lender in lenders.iter() {
+            let TypedResourceIndex::Component { index, ty } = *lender else {
+                bail!("host call {handle} borrows a resource of the host");
+            };
+            // The image names the handle alone, and a restore looks for it in
+            // the instance of the task.
+            ensure!(
+                matches!(
+                    &types[ty],
+                    TypeResourceTable::Concrete { instance, .. } if instance.as_u32() == place.0
+                ),
+                "host call {handle} borrows a handle of another instance"
+            );
+            lends.push(LendImage {
+                handle: index,
+                table: ty.as_u32(),
+            });
+        }
         let Some(Origin::HostCall(site)) = common.origin else {
             bail_bug!("host call {handle} has no call site");
         };
@@ -1604,10 +1692,37 @@ impl ConcurrentState {
             ty: site.ty.as_u32(),
             options: site.options.as_u32(),
             retptr: u32::try_from(site.retptr)?,
+            lends,
         };
         let activity = activity.as_ref().map(|activity| activity.activity);
         Ok((site.seq, image, activity))
     }
+}
+
+/// Checks that the calls of `image` account for exactly the number of lends of
+/// each `own` handle in `lent`.
+fn check_lends(image: &SuspendedImage, lent: &BTreeMap<GuestHandle, u32>) -> Result<()> {
+    let mut found = BTreeMap::new();
+    for call in &image.calls {
+        let instance = image_task(&image.tasks, call.task)?.instance;
+        for lend in &call.lends {
+            *found.entry((instance, lend.handle)).or_insert(0) += 1;
+        }
+    }
+    for (place, count) in lent {
+        let found = found.remove(place).unwrap_or(0);
+        ensure!(
+            found == *count,
+            "instance {}: handle {}: own handle is lent out {count} time(s), but the image \
+             accounts for {found}",
+            place.0,
+            place.1
+        );
+    }
+    if let Some((_, handle)) = found.keys().next() {
+        bail_bug!("a host call borrows handle {handle}, which is not lent out");
+    }
+    Ok(())
 }
 
 /// Returns the guest handle of the set that a waitable with the guest handle
@@ -1689,4 +1804,51 @@ fn image_task(tasks: &[TaskImage], task: u32) -> Result<&TaskImage> {
 /// Component model async needs a 32-bit or 64-bit host.
 fn to_usize(value: u32) -> usize {
     usize::try_from(value).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_calls_account_for_each_lend() {
+        let call = |task, handles: &[u32]| CallImage {
+            task,
+            handle: 9,
+            set: None,
+            ty: 0,
+            options: 0,
+            retptr: 0,
+            lends: handles
+                .iter()
+                .map(|&handle| LendImage { handle, table: 0 })
+                .collect(),
+        };
+        let task = |instance| TaskImage {
+            instance,
+            export: 0,
+            context: Default::default(),
+            thread: 1,
+            set: 1,
+        };
+        let image = SuspendedImage {
+            tasks: vec![task(0), task(1)],
+            calls: vec![call(0, &[3, 3]), call(0, &[3, 4]), call(1, &[3])],
+            ..Default::default()
+        };
+        let check = |lent: &[(GuestHandle, u32)]| {
+            check_lends(&image, &lent.iter().copied().collect()).is_ok()
+        };
+        assert!(check(&[((0, 3), 3), ((0, 4), 1), ((1, 3), 1)]));
+        // Something else has a lend of a handle of the calls.
+        assert!(!check(&[((0, 3), 4), ((0, 4), 1), ((1, 3), 1)]));
+        assert!(!check(&[((0, 3), 3), ((0, 4), 1), ((1, 3), 2)]));
+        // Something else has the only lend of another handle.
+        assert!(!check(&[
+            ((0, 3), 3),
+            ((0, 4), 1),
+            ((1, 3), 1),
+            ((0, 5), 1)
+        ]));
+    }
 }
