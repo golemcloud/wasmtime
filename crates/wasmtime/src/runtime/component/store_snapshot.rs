@@ -12,10 +12,7 @@ impl StoreData {
         id: ComponentInstanceId,
     ) -> (Pin<&mut ComponentInstance>, &mut HandleCounter, Vec<String>) {
         let data = &mut self.components;
-        let mut violations = Vec::new();
-        if data.trapped {
-            violations.push("the store is poisoned by an earlier trap".into());
-        }
+        let mut violations = data.embedder_violations();
         match &mut data.task_state {
             ComponentTaskState::NotConcurrent(state) => {
                 if !state.scopes.is_empty() {
@@ -25,13 +22,37 @@ impl StoreData {
             #[cfg(feature = "component-model-async")]
             ComponentTaskState::Concurrent(state) => state.idle_violations(&mut violations),
         }
-        if !data.component_host_table.is_empty() {
-            violations.push("the host holds component resources (ResourceAny)".into());
-        }
         (
             data.instances[id].as_mut().unwrap().get_mut(),
             &mut data.handle_counter,
             violations,
         )
+    }
+    /// Lists each store-wide part that prevents an image of tasks that wait
+    /// in their callbacks.
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn suspended_image_violations(&mut self) -> Vec<String> {
+        let data = &mut self.components;
+        let mut violations = data.embedder_violations();
+        match &mut data.task_state {
+            ComponentTaskState::NotConcurrent(_) => {
+                violations.push("the store has no concurrency support".into())
+            }
+            ComponentTaskState::Concurrent(state) => state.running_violations(&mut violations),
+        }
+        violations
+    }
+}
+
+impl ComponentStoreData {
+    fn embedder_violations(&self) -> Vec<String> {
+        let mut violations = Vec::new();
+        if self.trapped {
+            violations.push("the store is poisoned by an earlier trap".into());
+        }
+        if !self.component_host_table.is_empty() {
+            violations.push("the host holds component resources (ResourceAny)".into());
+        }
+        violations
     }
 }

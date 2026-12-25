@@ -44,6 +44,8 @@ mod resources;
 
 #[cfg(feature = "snapshot")]
 pub use self::handle_table::SlotImage;
+#[cfg(all(feature = "snapshot", feature = "component-model-async"))]
+pub use self::handle_table::{AsyncSlot, RESERVED_REP};
 pub use self::handle_table::{HandleCounter, HandleTable, RemovedResource};
 #[cfg(feature = "component-model-async")]
 pub use self::handle_table::{ThreadHandleTable, TransmitLocalState, Waitable};

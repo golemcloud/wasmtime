@@ -740,3 +740,5 @@ impl ThreadHandleTable {
 mod snapshot;
 #[cfg(feature = "snapshot")]
 pub use snapshot::SlotImage;
+#[cfg(all(feature = "snapshot", feature = "component-model-async"))]
+pub use snapshot::{AsyncSlot, RESERVED_REP};

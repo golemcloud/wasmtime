@@ -139,13 +139,7 @@ impl Instance {
             instances.push(InstanceHandlesImage {
                 backpressure,
                 next_free,
-                slots: slots
-                    .iter()
-                    .map(|s| match *s {
-                        SlotImage::Free { next } => HandleSlot::Free { next },
-                        SlotImage::Own { ty, rep } => HandleSlot::Own { table: ty, rep },
-                    })
-                    .collect(),
+                slots: handle_slots(&slots),
             });
         }
         Ok(HandleTablesImage { instances })
@@ -283,6 +277,16 @@ impl Instance {
             .filter(|info| info.ty.is_host_defined())
             .collect())
     }
+}
+
+pub(crate) fn handle_slots(slots: &[SlotImage]) -> Vec<HandleSlot> {
+    slots
+        .iter()
+        .map(|s| match *s {
+            SlotImage::Free { next } => HandleSlot::Free { next },
+            SlotImage::Own { ty, rep } => HandleSlot::Own { table: ty, rep },
+        })
+        .collect()
 }
 
 fn slot_images(table: &InstanceHandlesImage) -> Vec<SlotImage> {

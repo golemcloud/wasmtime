@@ -4,6 +4,7 @@
 //! The checks name every field, so a new field does not compile until a
 //! check, a capture or a reason to ignore it is added here.
 
+pub(crate) use super::futures_and_streams::suspended;
 use super::*;
 
 impl ConcurrentInstanceState {
@@ -62,8 +63,9 @@ impl ConcurrentState {
     /// Appends to `out` each part of the store-wide task state that shows
     /// running or queued work. Tasks that wait in their callbacks, and the
     /// host futures and table entries behind them, are not such work.
-    fn running_violations(&mut self, out: &mut Vec<String>) {
+    pub(crate) fn running_violations(&mut self, out: &mut Vec<String>) {
         let ConcurrentState {
+            suspended,
             unforced_current_thread,
             deferred_host_call,
             deferred_host_call_context,
@@ -78,7 +80,7 @@ impl ConcurrentState {
             event_loop_running,
             saved_next_switch_items,
 
-            // The caller checks these.
+            // The callers check these.
             table: _,
             interesting_tasks: _,
 
@@ -102,6 +104,7 @@ impl ConcurrentState {
             #[cfg(feature = "task-group-hook")]
                 trapping_thread: _,
         } = self;
+        suspended.violations(out);
         if !unforced_current_thread.is_none() {
             out.push(format!("current thread is {unforced_current_thread:?}"));
         }

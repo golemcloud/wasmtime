@@ -205,7 +205,7 @@ mod future_stream_any;
 mod futures_and_streams;
 mod observation;
 #[cfg(feature = "snapshot")]
-mod snapshot;
+pub(crate) mod snapshot;
 pub(crate) mod table;
 #[cfg(feature = "task-group-hook")]
 mod task_group_hook;
@@ -6207,6 +6207,9 @@ struct WaitableCommon {
     set: Option<TableId<WaitableSet>>,
     /// The handle with which the guest refers to this waitable, if any.
     handle: Option<u32>,
+    /// The call that created this task, if it is one that a snapshot can hold.
+    #[cfg(feature = "snapshot")]
+    origin: Option<snapshot::suspended::Origin>,
 }
 
 /// Represents a Component Model Async `waitable`.
@@ -6569,6 +6572,8 @@ enum Priority {
 
 /// Represents the Component Model Async state of a store.
 pub struct ConcurrentState {
+    #[cfg(feature = "snapshot")]
+    suspended: snapshot::suspended::SuspendedCalls,
     // Read-only mirror for call hooks. Deferred guest frames inherit this
     // snapshot until they materialize; context mutation updates both copies.
     nearest_guest_context: Option<OpaqueGuestTaskContext>,
@@ -6685,6 +6690,8 @@ pub struct ConcurrentState {
 impl Default for ConcurrentState {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "snapshot")]
+            suspended: Default::default(),
             nearest_guest_context: None,
             runtime_observer: None,
             observer_frozen: false,
@@ -6829,6 +6836,8 @@ impl ConcurrentState {
             futures: _,
 
             // These fields do not contain GC references.
+            #[cfg(feature = "snapshot")]
+                suspended: _,
             nearest_guest_context: _,
             runtime_observer: _,
             observer_frozen: _,
@@ -7381,6 +7390,8 @@ pub(crate) fn prepare_call<T, R>(
     if !store.0.may_enter() {
         bail!(Trap::CannotEnterComponent);
     }
+    #[cfg(feature = "snapshot")]
+    snapshot::suspended::check_export_call(store.0, &handle)?;
 
     let (options, _flags, ty, raw_options) = handle.abi_info(store.0);
 
@@ -7509,6 +7520,10 @@ fn stage_call0<T: 'static>(
     guest_thread: QualifiedThreadId,
     param_count: usize,
 ) -> Result<()> {
+    #[cfg(feature = "snapshot")]
+    if snapshot::suspended::stage_export_call(store.0, &handle, guest_thread)? {
+        return Ok(());
+    }
     let (_options, _, _ty, raw_options) = handle.abi_info(store.0);
     let is_concurrent = raw_options.async_;
     let callback = raw_options.callback;

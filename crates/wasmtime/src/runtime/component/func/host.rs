@@ -701,6 +701,8 @@ where
             },
         )?;
 
+        #[cfg(feature = "snapshot")]
+        instance.note_async_host_call(store.0, ty, options, retptr, rc)?;
         storage[0].write(ValRaw::u32(rc));
 
         Ok(())

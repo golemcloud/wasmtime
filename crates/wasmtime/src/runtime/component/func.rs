@@ -35,7 +35,7 @@ pub struct Func {
     instance: Instance,
 
     /// The export index of this lifted function within its component.
-    index: ExportIndex,
+    pub(crate) index: ExportIndex,
 
     /// The resolved core `VMFuncRef` for this lifted function, whose lifetime
     /// is bound to the `Store` this `Func` belongs to.
@@ -471,6 +471,8 @@ impl Func {
         if !store.0.may_enter() {
             bail!(crate::Trap::CannotEnterComponent);
         }
+        #[cfg(all(feature = "snapshot", feature = "component-model-async"))]
+        crate::component::concurrent::snapshot::suspended::check_sync_call(store.0, self)?;
 
         store.0.enter_guest_sync_call(async_, instance)?;
 
