@@ -1380,7 +1380,10 @@ mod suspended {
         StreamReadImage, StreamWriteImage, SuspendedImage, SuspendedLocals, TransmitType,
         WaitableSetImage,
     };
-    use wasmtime::{AsContextMut, Config, Engine, Result, Store, StoreContextMut, Trap, bail};
+    use wasmtime::{
+        AsContextMut, Config, Engine, MemoryKind, ResourceLimiter, Result, Store, StoreContextMut,
+        Trap, bail,
+    };
 
     /// Every export takes and returns the same types, so that nothing but the
     /// export itself tells two calls apart.
@@ -5646,6 +5649,60 @@ mod suspended {
         keep.call_async(&mut agent.store, (reader,)).await?;
         let refusal = agent.refusal();
         assert!(refusal.contains("2 component instances"), "{refusal}");
+        Ok(())
+    }
+
+    /// Allows memories of up to 1 MiB.
+    struct SmallMemories;
+
+    impl ResourceLimiter for SmallMemories {
+        fn memory_growing(
+            &mut self,
+            _: usize,
+            desired: usize,
+            _: Option<usize>,
+            _: MemoryKind,
+        ) -> Result<bool> {
+            Ok(desired <= 1 << 20)
+        }
+
+        fn table_growing(&mut self, _: usize, _: usize, _: Option<usize>) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_instantiation_does_not_prevent_a_capture() -> Result<()> {
+        let engine = engine()?;
+        let component = Component::new(&engine, ENDS)?;
+        let (mut agent, _) = waiting(&component, "read", 1, 3).await?;
+        let expected = agent.capture()?;
+
+        let large = Component::new(
+            &engine,
+            "(component (core module $m (memory 100)) (core instance (instantiate $m)))",
+        )?;
+        let host = Host::default();
+        let mut store = Store::new(&engine, ());
+        store.limiter(|_| Box::leak(Box::new(SmallMemories)));
+        let failed = Linker::new(&engine)
+            .instantiate_async(&mut store, &large)
+            .await;
+        let error = format!("{:#}", failed.err().unwrap());
+        assert!(error.contains("memory"), "{error}");
+        let instance = linker(&engine, &host)?
+            .instantiate_async(&mut store, &component)
+            .await?;
+        let mut agent = Agent {
+            store,
+            instance,
+            host,
+        };
+        agent.start("read", 1, 3)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        assert_eq!(image.tasks, expected.tasks);
+        assert_eq!(image.handles, expected.handles);
         Ok(())
     }
 

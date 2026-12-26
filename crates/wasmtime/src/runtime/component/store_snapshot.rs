@@ -34,12 +34,12 @@ impl StoreData {
     pub(crate) fn suspended_image_violations(&mut self) -> Vec<String> {
         let data = &mut self.components;
         let mut violations = data.embedder_violations();
-        // Sub-instances are not in this list, but instances whose instantiation
-        // failed are.
-        if data.instances.len() > 1 {
+        // This counts neither sub-instances nor instances whose instantiation
+        // has failed. The latter stay in `instances`, but can never run again.
+        if data.num_component_instances > 1 {
             violations.push(format!(
                 "the store has {} component instances",
-                data.instances.len()
+                data.num_component_instances
             ));
         }
         match &mut data.task_state {

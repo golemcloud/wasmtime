@@ -537,12 +537,12 @@ impl HostEndImage {
     /// polled when the guest reads, or after the tasks have continued if a
     /// read already waits.
     ///
-    /// The reader belongs to the guest. The restore fails if `configure` or a
-    /// later closure closes, pipes, replaces or gives away the reader.
-    /// `configure` must not keep another reader of the same end, such as a
-    /// clone of a [`FutureAny`](crate::component::FutureAny), for later use:
-    /// nothing detects its use after the restore has returned, and it can
-    /// invalidate the handle of the guest.
+    /// The reader belongs to the guest. `configure` must not close, pipe or
+    /// replace it, and must not keep another reader of the same end or give one
+    /// away, such as a clone of a [`FutureAny`](crate::component::FutureAny).
+    /// This can invalidate the handle of the guest. The restore detects common
+    /// violations and fails then, but it does not detect all of them, and none
+    /// after it has returned.
     pub fn produce_future<T, R>(
         &self,
         store: impl AsContextMut<Data = T>,
@@ -661,7 +661,11 @@ const READER_CHANGED: &str =
     "a closure has closed, piped, replaced or given away the reader of a restored end";
 
 /// Fails unless `read` is still the end that [`mark_restored_reader`] marked,
-/// has the guest handle `handle`, is in `set`, and nobody has used it.
+/// has the guest handle `handle`, is in `set`, and is unused.
+///
+/// This detects common violations of the rules for `configure`, not all. For
+/// example, another instance can have given a copy of the reader the same
+/// handle.
 fn check_restored_reader(
     store: &mut StoreOpaque,
     read: TableId<TransmitHandle>,
@@ -862,7 +866,8 @@ impl Instance {
     ///
     /// * the store runs, has queued work, or is poisoned;
     /// * the store has another component instance, because it could hold a copy
-    ///   of a stream or future of this one;
+    ///   of a stream or future of this one. One whose instantiation has failed
+    ///   does not count;
     /// * a task waits on a native stack, was called by a guest, runs in more
     ///   than one thread, or has already returned its result;
     /// * two tasks wait on the same waitable set;

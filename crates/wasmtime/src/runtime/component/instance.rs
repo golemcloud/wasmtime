@@ -837,7 +837,7 @@ impl<'a> Instantiator<'a> {
                     // `start_raw` and will run the latter on a fiber if
                     // required per `asyncness`.
 
-                    let (mut instance, needs_startup) = {
+                    let result = {
                         let (mut limiter, store) = store.0.resource_limiter_and_store_opaque();
                         unsafe {
                             crate::Instance::new_raw(
@@ -846,9 +846,15 @@ impl<'a> Instantiator<'a> {
                                 module,
                                 imports.as_ref(),
                             )
-                            .await?
+                            .await
                         }
                     };
+                    // No guest code has run, so the store stays usable and must
+                    // not keep the call.
+                    if result.is_err() && exit {
+                        store.0.exit_guest_sync_call()?;
+                    }
+                    let (mut instance, needs_startup) = result?;
 
                     if needs_startup {
                         if asyncness == Asyncness::No {
