@@ -717,12 +717,35 @@ impl<T> FutureReader<T> {
     pub fn set_host_end_id(&mut self, mut store: impl AsContextMut, id: u64) -> Result<()> {
         set_host_end_id(store.as_context_mut().0, self.id(), id)
     }
+
+    /// Returns the identifier that [`FutureReader::set_host_end_id`] gave to
+    /// the host's part of this future, or `None` if it has none.
+    ///
+    /// With it, the embedder recognizes a future that it gave to a guest and
+    /// that comes back, before it takes the reader over and sets a new
+    /// identifier. A future that a guest made has no identifier when it first
+    /// comes to the host.
+    ///
+    /// The reader must belong to `store`, as for
+    /// [`FutureReader::set_host_end_id`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this future has already been closed.
+    pub fn host_end_id(&self, mut store: impl AsContextMut) -> Result<Option<u64>> {
+        host_end_id(store.as_context_mut().0, self.id())
+    }
 }
 
 impl<T> StreamReader<T> {
     /// Like [`FutureReader::set_host_end_id`] for a stream.
     pub fn set_host_end_id(&mut self, mut store: impl AsContextMut, id: u64) -> Result<()> {
         set_host_end_id(store.as_context_mut().0, self.id(), id)
+    }
+
+    /// Like [`FutureReader::host_end_id`] for a stream.
+    pub fn host_end_id(&self, mut store: impl AsContextMut) -> Result<Option<u64>> {
+        host_end_id(store.as_context_mut().0, self.id())
     }
 }
 
@@ -732,6 +755,13 @@ fn set_host_end_id(store: &mut StoreOpaque, read: TableId<TransmitHandle>, id: u
     let end = state.get_mut(transmit)?.host_end();
     state.get_mut(end)?.common.origin = Some(Origin::HostEnd(id));
     Ok(())
+}
+
+fn host_end_id(store: &mut StoreOpaque, read: TableId<TransmitHandle>) -> Result<Option<u64>> {
+    let state = store.concurrent_state_mut_without_forcing_current_thread();
+    let transmit = state.get_mut(read)?.state;
+    let end = state.get_mut(transmit)?.host_end();
+    state.host_end_id(end)
 }
 
 impl TransmitState {
@@ -1525,6 +1555,7 @@ impl Instance {
                 }
                 _ => {
                     let other = if *id == write { read } else { write };
+                    state.check_host_end_at_rest(other)?;
                     let host_id = state.host_end_id(other)?;
                     let (captured, transfers) = self.capture_host_end(
                         component.types(),
@@ -2645,22 +2676,28 @@ impl ConcurrentState {
     /// Returns the embedder's identifier of `end`, which the host holds or
     /// which is gone.
     fn host_end_id(&mut self, end: TableId<TransmitHandle>) -> Result<Option<u64>> {
+        Ok(match self.get_mut(end)?.common.origin {
+            Some(Origin::HostEnd(id)) => Some(id),
+            _ => None,
+        })
+    }
+
+    /// Fails unless `end`, which the host holds or which is gone, has no event
+    /// and is in no set.
+    fn check_host_end_at_rest(&mut self, end: TableId<TransmitHandle>) -> Result<()> {
         let WaitableCommon {
             event,
             set,
             // The caller checks this, because a guest that dropped the end
             // leaves it set.
             handle: _,
-            origin,
+            origin: _,
         } = &self.get_mut(end)?.common;
         ensure!(
             event.is_none() && set.is_none(),
             "the host's end of a stream or future is not at rest"
         );
-        Ok(match origin {
-            Some(Origin::HostEnd(id)) => Some(*id),
-            _ => None,
-        })
+        Ok(())
     }
 
     /// Finds the streams and futures of which the guest has none of `ends`.

@@ -3852,6 +3852,9 @@ mod suspended {
         log: Vec<String>,
         /// Readers that the host has not piped.
         kept: Vec<FutureReader<u32>>,
+        /// The identifier of each reader that came from the guest, by the
+        /// number of its consumer.
+        came: Vec<(u32, Option<u64>)>,
         /// The copy of stream 40, which the guest gets a second time.
         twin: Option<StreamAny>,
     }
@@ -4152,6 +4155,8 @@ mod suspended {
             id: u32,
             mut reader: StreamReader<u8>,
         ) -> Result<()> {
+            let came = reader.host_end_id(&mut store)?;
+            self.0.lock().unwrap().came.push((id, came));
             if let Some(id) = identifier(id) {
                 reader.set_host_end_id(&mut store, id)?;
             }
@@ -4170,6 +4175,8 @@ mod suspended {
             id: u32,
             mut reader: FutureReader<u32>,
         ) -> Result<()> {
+            let came = reader.host_end_id(&mut store)?;
+            self.0.lock().unwrap().came.push((id, came));
             if let Some(id) = identifier(id) {
                 reader.set_host_end_id(&mut store, id)?;
             }
@@ -4283,6 +4290,9 @@ mod suspended {
     /// * `leave-read(id, _)` leaves a read pending and returns at once.
     /// * `pair(id, _)` makes the host pipe a future of its own, and waits for
     ///   host call `10 * id`.
+    /// * `back(id, _)` gives the future `id` of the host to the consumer
+    ///   `id + 1`, the stream `id + 2` to `id + 3`, and to `id + 4` a stream of
+    ///   its own whose writable end it has dropped.
     /// * `get` reads a future of the guest, which `put(id, _)` writes with the
     ///   result of host call `id`.
     const ENDS: &str = r#"
@@ -4615,6 +4625,19 @@ mod suspended {
     (func (export "one-cb") (param i32 i32 i32) (result i32)
       (call $exit (i32.const 1)))
 
+    (func (export "back") (param $id i32) (param i32) (result i32)
+      (local $ends i64)
+      (call $settle (i32.add (local.get $id) (i32.const 1)) (call $value (local.get $id)))
+      (call $sink
+        (i32.add (local.get $id) (i32.const 3))
+        (call $source (i32.add (local.get $id) (i32.const 2))))
+      (local.set $ends (call $s.new))
+      (call $s.drop-w (i32.wrap_i64 (i64.shr_u (local.get $ends) (i64.const 32))))
+      (call $sink
+        (i32.add (local.get $id) (i32.const 4))
+        (i32.wrap_i64 (local.get $ends)))
+      (call $exit (i32.const 1)))
+
     (func (export "get") (param i32 i32) (result i32)
       (local $b i32) (local $ends i64)
       (local.set $b (call $task (i32.const 0)))
@@ -4692,7 +4715,9 @@ mod suspended {
   (func (export "get") (type $f)
     (canon lift (core func $i "get") async (callback (core func $i "await-cb"))))
   (func (export "put") (type $f)
-    (canon lift (core func $i "put") async (callback (core func $i "put-cb")))))
+    (canon lift (core func $i "put") async (callback (core func $i "put-cb"))))
+  (func (export "back") (type $f)
+    (canon lift (core func $i "back") async (callback (core func $i "one-cb")))))
 "#;
 
     /// Runs one call until it waits.
@@ -4770,6 +4795,32 @@ mod suspended {
             assert_eq!(agent.finish(call).await?, 126);
             assert!(agent.is_idle());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_host_recognizes_a_reader_that_comes_back() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let (mut agent, call) = waiting(&component, "back", 1, 0).await?;
+        assert_eq!(agent.finish(call).await?, 1);
+        let ends = agent.host.2.clone();
+        let came = std::mem::take(&mut ends.0.lock().unwrap().came);
+        assert_eq!(came, [(2, Some(1)), (4, Some(3)), (5, None)]);
+
+        // The guest makes this future.
+        agent.start("give", 11, 0)?;
+        agent.settle().await?;
+        assert_eq!(ends.0.lock().unwrap().came, [(11, None)]);
+
+        let mut future = ends.value(agent.store.as_context_mut(), 12)?;
+        assert_eq!(future.host_end_id(&mut agent.store)?, Some(12));
+        future.set_host_end_id(&mut agent.store, 13)?;
+        assert_eq!(future.host_end_id(&mut agent.store)?, Some(13));
+        future.close(&mut agent.store)?;
+        assert!(future.host_end_id(&mut agent.store).is_err());
+        let mut stream = ends.source(agent.store.as_context_mut(), 14)?;
+        stream.close(&mut agent.store)?;
+        assert!(stream.host_end_id(&mut agent.store).is_err());
         Ok(())
     }
 
