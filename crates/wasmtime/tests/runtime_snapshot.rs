@@ -1372,7 +1372,8 @@ mod suspended {
         Accessor, Component, Destination, FutureConsumer, FutureReader, GuestWriteInterceptor,
         Instance, Linker, LinkerInstance, Resource, ResourceType, RuntimeActivityKind,
         RuntimeObservation, Source as SourceOf, StreamAny, StreamConsumer, StreamProducer,
-        StreamReader, StreamResult, TaskGroupId, TypedFunc, TypedFuncCallConcurrent, VecBuffer,
+        StreamReader, StreamResult, TaskGroupId, TypedFunc, TypedFuncCallConcurrent, Val,
+        VecBuffer,
     };
     use wasmtime::snapshot::{
         CallImage, HandleSlot, HandleTablesImage, HostEnd, HostEndState, LendImage, ReissuedCall,
@@ -1919,14 +1920,32 @@ mod suspended {
             format!("{:#}", error.unwrap_err())
         }
 
+        /// Creates a store without asynchronous host functions, which allows
+        /// `TypedFunc::call`.
+        fn sync(component: &Component) -> Result<Agent> {
+            let host = Host::default();
+            let mut store = Store::new(component.engine(), ());
+            let mut linker = Linker::new(component.engine());
+            host.2.link(&mut linker.root())?;
+            let instance = linker.instantiate(&mut store, component)?;
+            Ok(Agent {
+                store,
+                instance,
+                host,
+            })
+        }
+
         /// Creates a store with everything in `image` but the tasks.
         async fn without_tasks(component: &Component, image: &Image) -> Result<Agent> {
-            let mut agent = Agent::new(component).await?;
-            super::restore(&mut agent.store, &agent.instance, &image.core, Mode::Cow)?;
-            agent
-                .instance
-                .restore_handle_tables(&mut agent.store, &image.handles, |handle| Ok(handle.rep))?;
-            Ok(agent)
+            Agent::new(component).await?.with_state(image)
+        }
+
+        /// Restores everything in `image` but the tasks.
+        fn with_state(mut self, image: &Image) -> Result<Agent> {
+            super::restore(&mut self.store, &self.instance, &image.core, Mode::Cow)?;
+            self.instance
+                .restore_handle_tables(&mut self.store, &image.handles, |handle| Ok(handle.rep))?;
+            Ok(self)
         }
 
         fn restore_tasks(&mut self, image: &Image, calls: Vec<ReissuedCall>) -> Result<()> {
@@ -1966,6 +1985,19 @@ mod suspended {
                 |_| Ok(()),
                 move |_: &Accessor<()>| Box::pin(host.call(id)),
             )
+        }
+
+        /// Checks that a restore has failed and that nothing can enter the
+        /// instance since.
+        fn assert_restore_failed(&mut self, exports: &[&str]) {
+            let violations = self.instance.runtime_image_violations(&mut self.store);
+            assert!(
+                violations.iter().any(|v| v.contains("has failed")),
+                "{violations:?}"
+            );
+            for name in exports {
+                assert!(self.start(name, 0, 0).is_err(), "{name}");
+            }
         }
 
         fn is_idle(&mut self) -> bool {
@@ -3959,6 +3991,34 @@ mod suspended {
         }
     }
 
+    /// Runs a closure at the start of each write and lets the consumer take it.
+    struct OnWrite<F>(F);
+
+    impl<F> GuestWriteInterceptor<(), u8> for OnWrite<F>
+    where
+        F: FnMut(StoreContextMut<'_, ()>) -> Result<()> + Send + Unpin + 'static,
+    {
+        fn write_started(mut self: Pin<&mut Self>, store: StoreContextMut<'_, ()>) -> Result<()> {
+            (self.0)(store)
+        }
+
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            store: StoreContextMut<'_, ()>,
+            source: SourceOf<'_, u8>,
+            finish: bool,
+            native: &mut dyn FnMut(
+                &mut Context<'_>,
+                StoreContextMut<'_, ()>,
+                SourceOf<'_, u8>,
+                bool,
+            ) -> Poll<Result<StreamResult>>,
+        ) -> Poll<Result<StreamResult>> {
+            native(cx, store, source, finish)
+        }
+    }
+
     /// Takes what the guest writes itself when the consumer is gone, so that the
     /// guest does not hear of that.
     struct Absorb(u32, Ends);
@@ -5305,19 +5365,20 @@ mod suspended {
         Ok(())
     }
 
+    /// Returns another reader of the end of `reader`.
+    fn alias(
+        mut store: StoreContextMut<'_, ()>,
+        reader: &mut StreamReader<u8>,
+    ) -> Result<StreamReader<u8>> {
+        let spare = StreamReader::new(&mut store, vec![0u8])?;
+        let any = std::mem::replace(reader, spare).try_into_stream_any(&mut store)?;
+        std::mem::replace(reader, StreamReader::try_from_stream_any(any.clone())?)
+            .close(&mut store)?;
+        StreamReader::try_from_stream_any(any)
+    }
+
     #[tokio::test]
     async fn configure_must_leave_its_reader_in_place() -> Result<()> {
-        /// Pipes or closes the end of `reader`, which keeps its id.
-        fn alias(
-            mut store: StoreContextMut<'_, ()>,
-            reader: &mut StreamReader<u8>,
-        ) -> Result<StreamReader<u8>> {
-            let spare = StreamReader::new(&mut store, vec![0u8])?;
-            let any = std::mem::replace(reader, spare).try_into_stream_any(&mut store)?;
-            std::mem::replace(reader, StreamReader::try_from_stream_any(any.clone())?)
-                .close(&mut store)?;
-            StreamReader::try_from_stream_any(any)
-        }
         let component = Component::new(&engine()?, ENDS)?;
         let (mut agent, _) = waiting(&component, "read", 1, 3).await?;
         let image = agent.capture()?;
@@ -5366,10 +5427,7 @@ mod suspended {
                 continue;
             }
             let error = result.unwrap_err().to_string();
-            assert!(
-                error.contains("`configure` closed, piped"),
-                "{what}: {error}"
-            );
+            assert!(error.contains("closed, piped"), "{what}: {error}");
             assert!(agent.start("read", 0, 0).is_err(), "{what}");
         }
 
@@ -5381,7 +5439,260 @@ mod suspended {
         let end =
             image.tasks.host_ends[0].produce_future(&mut agent.store, producer, |s, r| r.close(s));
         let error = agent.restore_with(&image, vec![], vec![end]).unwrap_err();
-        assert!(error.to_string().contains("`configure` closed"), "{error}");
+        assert!(error.to_string().contains("closed, piped"), "{error}");
+        Ok(())
+    }
+
+    /// The first end has no waiting read, so nothing after the restore would
+    /// notice that its reader is gone.
+    #[tokio::test]
+    async fn a_later_closure_cannot_take_an_earlier_reader() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        // The second end has a `configure` or an `accept`.
+        for (second, id, calls) in [("late", 2, &[10, 20][..]), ("write", 51, &[10])] {
+            let mut agent = Agent::new(&component).await?;
+            agent.start("late", 1, 3)?;
+            agent.start(second, id, 3)?;
+            agent.settle().await?;
+            let image = agent.capture()?;
+            assert_eq!(image.locals.host_ends, [Some(1), Some(id.into())]);
+            assert_eq!(image.tasks.host_ends[0].state, readable(None));
+            for what in ["nothing", "close", "pipe"] {
+                let mut agent = Agent::without_tasks(&component, &image).await?;
+                let ends = agent.host.2.clone();
+                let kept = Arc::new(Mutex::new(None));
+                let keep = kept.clone();
+                let [first, last] = image.tasks.host_ends[..] else {
+                    bail!("not two ends");
+                };
+                let first = first.produce_stream(
+                    &mut agent.store,
+                    ends.producer(1),
+                    move |store, reader| {
+                        *keep.lock().unwrap() = Some(alias(store, reader)?);
+                        Ok(())
+                    },
+                );
+                let sink = ends.clone();
+                let take = move |store: StoreContextMut<'_, ()>| {
+                    let mut reader = kept.lock().unwrap().take().unwrap();
+                    match what {
+                        "close" => reader.close(store),
+                        "pipe" => reader.pipe(store, sink.gate(1)),
+                        _ => Ok(()),
+                    }
+                };
+                let last = if second == "late" {
+                    last.produce_stream(&mut agent.store, ends.producer(id), move |store, _| {
+                        take(store)
+                    })
+                } else {
+                    let ends = ends.clone();
+                    last.consume_stream(&mut agent.store, move |mut store, reader| {
+                        take(store.as_context_mut())?;
+                        ends.sink(store, id, reader)
+                    })
+                };
+                let reissued = image.tasks.calls.iter().zip(calls);
+                let reissued = reissued
+                    .map(|(call, id)| agent.reissue(call, *id))
+                    .collect();
+                let result = agent.restore_with(&image, reissued, vec![first, last]);
+                if what == "nothing" {
+                    result?;
+                    agent.start("late", 0, 0)?;
+                    continue;
+                }
+                let error = result.expect_err(&format!("{second} {what}")).to_string();
+                assert!(error.contains("closed, piped"), "{second} {what}: {error}");
+                agent.assert_restore_failed(&["late"]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Without tasks the writes start in the restore, after the other closures.
+    #[tokio::test]
+    async fn an_interceptor_cannot_take_a_restored_reader() -> Result<()> {
+        let text = ENDS.replace(
+            "(drop (call $read-one (local.get $id)))",
+            "(drop (call $open (local.get $id) (i32.const 1)))",
+        );
+        assert_ne!(text, ENDS);
+        let component = Component::new(&engine()?, text)?;
+        let mut agent = Agent::new(&component).await?;
+        for (name, id) in [("leave-read", 1), ("leave-write", 51)] {
+            let call = agent.start(name, id, 3)?;
+            agent.finish(call).await?;
+        }
+        agent.settle().await?;
+        let image = agent.capture()?;
+        assert!(image.tasks.tasks.is_empty());
+        for close in [false, true] {
+            let mut agent = Agent::without_tasks(&component, &image).await?;
+            let ends = agent.host.2.clone();
+            let kept = Arc::new(Mutex::new(None));
+            let keep = kept.clone();
+            let [read, write] = image.tasks.host_ends[..] else {
+                bail!("not two ends");
+            };
+            let host_ends = vec![
+                read.produce_stream(&mut agent.store, ends.producer(1), move |store, reader| {
+                    *keep.lock().unwrap() = Some(alias(store, reader)?);
+                    Ok(())
+                }),
+                write.consume_stream(
+                    &mut agent.store,
+                    move |mut store, mut reader: StreamReader<u8>| {
+                        let on_write = OnWrite(move |store: StoreContextMut<'_, ()>| {
+                            let mut reader = kept.lock().unwrap().take().unwrap();
+                            if close { reader.close(store) } else { Ok(()) }
+                        });
+                        reader.intercept_guest_writes(&mut store, on_write)?;
+                        reader.pipe(store, ends.gate(51))
+                    },
+                ),
+            ];
+            let result = agent.restore_with(&image, vec![], host_ends);
+            if !close {
+                result?;
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("closed, piped"), "{error}");
+            agent.assert_restore_failed(&["read"]);
+        }
+        Ok(())
+    }
+
+    /// Two writes have outlived their tasks, so they start in the restore.
+    #[tokio::test]
+    async fn a_write_that_cannot_start_fails_a_restore_without_tasks() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let mut agent = Agent::new(&component).await?;
+        for id in [51, 52] {
+            let call = agent.start("leave-write", id, 3)?;
+            agent.finish(call).await?;
+        }
+        agent.settle().await?;
+        let image = agent.capture()?;
+        assert!(image.tasks.tasks.is_empty());
+        for what in ["nothing", "error", "poison"] {
+            let mut agent = Agent::without_tasks(&component, &image).await?;
+            let ends = agent.host.2.clone();
+            let func = agent.instance.get_func(&mut agent.store, "read").unwrap();
+            let mut host_ends = ends.restore(&mut agent.store, &image);
+            host_ends[1] = image.tasks.host_ends[1].consume_stream(
+                &mut agent.store,
+                move |mut store, mut reader: StreamReader<u8>| {
+                    let on_write = OnWrite(move |store: StoreContextMut<'_, ()>| match what {
+                        "error" => bail!("no such write"),
+                        "poison" => {
+                            // The interceptor does not report this failure.
+                            let args = [Val::U32(0), Val::U32(0)];
+                            let mut results = [Val::U32(0)];
+                            let result = func.start_call_concurrent(store, &args, &mut results);
+                            assert!(result.is_err());
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    });
+                    reader.intercept_guest_writes(&mut store, on_write)?;
+                    reader.pipe(store, ends.gate(52))
+                },
+            );
+            let result = agent.restore_with(&image, vec![], host_ends);
+            assert_eq!(agent.host.2.take_log(), ["write 51"], "{what}");
+            if what == "nothing" {
+                result?;
+                continue;
+            }
+            let error = result.expect_err(what).to_string();
+            let expected = if what == "error" {
+                "no such write"
+            } else {
+                "poisoned"
+            };
+            assert!(error.contains(expected), "{what}: {error}");
+            agent.assert_restore_failed(&["read", "write", "get"]);
+        }
+        Ok(())
+    }
+
+    /// Keeps a stream or future that it gets.
+    const HOLDER: &str = r#"
+(component
+  (core module $m (func (export "keep") (param i32)))
+  (core instance $i (instantiate $m))
+  (type $bytes (stream u8))
+  (type $value (future u32))
+  (func (export "keep-stream") (param "s" $bytes) (canon lift (core func $i "keep")))
+  (func (export "keep-future") (param "f" $value) (canon lift (core func $i "keep"))))
+"#;
+
+    #[tokio::test]
+    async fn a_reader_in_another_instance_is_not_an_end_of_the_host() -> Result<()> {
+        let engine = engine()?;
+        let component = Component::new(&engine, ENDS)?;
+        let (mut agent, _) = waiting(&component, "give", 30, 0).await?;
+        agent.capture()?;
+        let holder = Component::new(&engine, HOLDER)?;
+        let holder = Linker::new(&engine)
+            .instantiate_async(&mut agent.store, &holder)
+            .await?;
+        let keep =
+            holder.get_typed_func::<(FutureReader<u32>,), ()>(&mut agent.store, "keep-future")?;
+        let reader = agent.host.2.0.lock().unwrap().kept.pop().unwrap();
+        keep.call_async(&mut agent.store, (reader,)).await?;
+        let refusal = agent.refusal();
+        assert!(refusal.contains("2 component instances"), "{refusal}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_closure_cannot_give_a_restored_reader_to_another_instance() -> Result<()> {
+        let engine = engine()?;
+        let component = Component::new(&engine, SYNC_ENDS)?;
+        let holder = Component::new(&engine, HOLDER)?;
+        let mut agent = Agent::sync(&component)?;
+        agent.start("wait", 1, 0)?;
+        agent.start("wait", 2, 0)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        // The other instance gives its first handle the same number.
+        assert_eq!(image.tasks.host_ends[0].end.handle, 1);
+        for giver in [0, 1] {
+            let mut agent = Agent::sync(&component)?.with_state(&image)?;
+            let ends = agent.host.2.clone();
+            let holder = Linker::new(&engine).instantiate(&mut agent.store, &holder)?;
+            let keep = holder
+                .get_typed_func::<(StreamReader<u8>,), ()>(&mut agent.store, "keep-stream")?;
+            let kept = Arc::new(Mutex::new(None));
+            let host_ends = (0..2)
+                .map(|i| {
+                    let kept = kept.clone();
+                    image.tasks.host_ends[i].produce_stream(
+                        &mut agent.store,
+                        ends.producer(1),
+                        move |mut store, reader| {
+                            if i == 0 {
+                                let alias = alias(store.as_context_mut(), reader)?;
+                                *kept.lock().unwrap() = Some(alias);
+                            }
+                            if i == giver {
+                                let reader = kept.lock().unwrap().take().unwrap();
+                                keep.call(store, (reader,))?;
+                            }
+                            Ok(())
+                        },
+                    )
+                })
+                .collect();
+            let result = agent.restore_with(&image, vec![], host_ends);
+            let error = result.expect_err(&format!("closure {giver}")).to_string();
+            assert!(error.contains("closed, piped"), "{error}");
+            agent.assert_restore_failed(&["wait"]);
+        }
         Ok(())
     }
 
@@ -5441,11 +5752,7 @@ mod suspended {
 
     /// `wait(id, m)` waits for a read of stream `id` (`m` = 0) or a write to it
     /// (`m` = 1), and returns the code of the event. `poke` changes the memory.
-    #[tokio::test]
-    async fn a_closure_of_the_restore_cannot_enter_the_instance() -> Result<()> {
-        let component = Component::new(
-            &engine()?,
-            r#"
+    const SYNC_ENDS: &str = r#"
 (component
   (type $bytes (stream u8))
   (import "source" (func $source (param "id" u32) (result $bytes)))
@@ -5505,21 +5812,11 @@ mod suspended {
     (canon lift (core func $i "wait") async (callback (core func $i "wait-cb"))))
   (func (export "poke") (param "id" u32) (param "n" u32) (result u32)
     (canon lift (core func $i "poke"))))
-"#,
-        )?;
-        // Without asynchronous host functions the store allows `call`.
-        let instantiate = || -> Result<Agent> {
-            let host = Host::default();
-            let mut store = Store::new(component.engine(), ());
-            let mut linker = Linker::new(component.engine());
-            host.2.link(&mut linker.root())?;
-            let instance = linker.instantiate(&mut store, &component)?;
-            Ok(Agent {
-                store,
-                instance,
-                host,
-            })
-        };
+"#;
+
+    #[tokio::test]
+    async fn a_closure_of_the_restore_cannot_enter_the_instance() -> Result<()> {
+        let component = Component::new(&engine()?, SYNC_ENDS)?;
         let poked = |agent: &mut Agent| {
             let state = capture(&mut agent.store, &agent.instance);
             state.iter().any(|core| {
@@ -5528,27 +5825,33 @@ mod suspended {
             })
         };
         for mode in [0, 1] {
-            let mut agent = instantiate()?;
+            let mut agent = Agent::sync(&component)?;
             agent.start("wait", 1, mode)?;
             agent.settle().await?;
             let image = agent.capture()?;
             // "wait" is the export that a continuing call would name.
-            for (name, sync) in [("poke", true), ("poke", false), ("wait", false)] {
-                let mut agent = instantiate()?;
-                super::restore(&mut agent.store, &agent.instance, &image.core, Mode::Cow)?;
-                agent.instance.restore_handle_tables(
-                    &mut agent.store,
-                    &image.handles,
-                    |handle| Ok(handle.rep),
-                )?;
+            for (name, how) in [
+                ("poke", "sync"),
+                ("poke", "concurrent"),
+                ("wait", "concurrent"),
+                ("poke", "untyped"),
+                ("wait", "untyped"),
+            ] {
+                let mut agent = Agent::sync(&component)?.with_state(&image)?;
                 let f: Export = agent.instance.get_typed_func(&mut agent.store, name)?;
                 let refusal = Arc::new(Mutex::new(None));
                 let entered = refusal.clone();
                 let enter = move |mut store: StoreContextMut<'_, ()>| {
-                    let result = if sync {
-                        f.call(&mut store, (0, 0)).map(drop)
-                    } else {
-                        f.start_call_concurrent(&mut store, (0, 0)).map(drop)
+                    let result = match how {
+                        "sync" => f.call(&mut store, (0, 0)).map(drop),
+                        "concurrent" => f.start_call_concurrent(&mut store, (0, 0)).map(drop),
+                        _ => {
+                            let args = [Val::U32(0), Val::U32(0)];
+                            let mut results = [Val::U32(0)];
+                            f.func()
+                                .start_call_concurrent(&mut store, &args, &mut results)
+                                .map(drop)
+                        }
                     };
                     *entered.lock().unwrap() = Some(result);
                 };
@@ -5566,17 +5869,21 @@ mod suspended {
                         ends.sink(store, 1, reader)
                     })
                 };
-                agent.restore_with(&image, vec![], vec![host_end])?;
-                let what = format!("{name} {sync} {mode}");
+                let restored = agent.restore_with(&image, vec![], vec![host_end]);
+                let what = format!("{name} {how} {mode}");
                 let result = refusal.lock().unwrap().take().unwrap();
                 let error = result.err().expect(&what).to_string();
                 assert!(error.contains("restore"), "{what}: {error}");
                 assert!(!poked(&mut agent), "{what}");
-                if sync {
-                    // A failed synchronous call poisons the store.
-                    assert!(agent.start("wait", 0, 0).is_err());
+                if how != "concurrent" {
+                    // These failures poison the store, even though the closure
+                    // does not report them.
+                    let error = restored.expect_err(&what).to_string();
+                    assert!(error.contains("poisoned"), "{what}: {error}");
+                    agent.assert_restore_failed(&["wait", "poke"]);
                     continue;
                 }
+                restored?;
                 let call = agent.start("wait", 0, 0)?;
                 if mode == 0 {
                     ends.send(1, &[1, 2]);

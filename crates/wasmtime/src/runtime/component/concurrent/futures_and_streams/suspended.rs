@@ -533,10 +533,16 @@ impl HostEndImage {
     /// [`Instance::restore_suspended`] makes the reader and gives it to
     /// `configure`, which does what the embedder does with each reader before a
     /// guest gets it, such as [`FutureReader::set_host_end_id`] and
-    /// [`FutureReader::register_terminal_observer`]. It is an error if
-    /// `configure` closes, pipes or replaces the reader. The producer is first
+    /// [`FutureReader::register_terminal_observer`]. The producer is first
     /// polled when the guest reads, or after the tasks have continued if a
     /// read already waits.
+    ///
+    /// The reader belongs to the guest. The restore fails if `configure` or a
+    /// later closure closes, pipes, replaces or gives away the reader.
+    /// `configure` must not keep another reader of the same end, such as a
+    /// clone of a [`FutureAny`](crate::component::FutureAny), for later use:
+    /// nothing detects its use after the restore has returned, and it can
+    /// invalidate the handle of the guest.
     pub fn produce_future<T, R>(
         &self,
         store: impl AsContextMut<Data = T>,
@@ -556,13 +562,14 @@ impl HostEndImage {
                 let made = reader.id();
                 mark_restored_reader(store.0, made)?;
                 configure(store.as_context_mut(), &mut reader)?;
-                check_restored_reader(store.0, made, reader.id())?;
+                ensure!(reader.id() == made, "{READER_CHANGED}");
                 Ok(made)
             })))
         })
     }
 
-    /// Like [`HostEndImage::produce_future`] for a readable end of a stream.
+    /// Like [`HostEndImage::produce_future`] for a readable end of a stream,
+    /// with the same rules for `configure`.
     ///
     /// The guest has every item that the captured producer gave to its
     /// [`Destination`](crate::component::Destination), so the new producer
@@ -586,7 +593,7 @@ impl HostEndImage {
                 let made = reader.id();
                 mark_restored_reader(store.0, made)?;
                 configure(store.as_context_mut(), &mut reader)?;
-                check_restored_reader(store.0, made, reader.id())?;
+                ensure!(reader.id() == made, "{READER_CHANGED}");
                 Ok(made)
             })))
         })
@@ -650,21 +657,24 @@ fn mark_restored_reader(store: &mut StoreOpaque, read: TableId<TransmitHandle>) 
     Ok(())
 }
 
-/// Fails unless the reader that `configure` left behind, `configured`, is
-/// still the end `made` and nobody else has taken or used that.
+const READER_CHANGED: &str =
+    "a closure has closed, piped, replaced or given away the reader of a restored end";
+
+/// Fails unless `read` is still the end that [`mark_restored_reader`] marked,
+/// has the guest handle `handle`, is in `set`, and nobody has used it.
 fn check_restored_reader(
     store: &mut StoreOpaque,
-    made: TableId<TransmitHandle>,
-    configured: TableId<TransmitHandle>,
+    read: TableId<TransmitHandle>,
+    handle: Option<u32>,
+    set: Option<TableId<WaitableSet>>,
 ) -> Result<()> {
-    const CHANGED: &str = "`configure` closed, piped or replaced the reader of the restored end";
     let state = store.concurrent_state_mut()?;
-    let Some(TransmitHandle { common, state: id }) = state.get_mut(made).ok() else {
-        bail!("{CHANGED}");
+    let Ok(TransmitHandle { common, state: id }) = state.get_mut(read) else {
+        bail!("{READER_CHANGED}");
     };
-    let is_same = made == configured
-        && common.handle.is_none()
-        && matches!(common.origin.take(), Some(Origin::Restored));
+    let is_same = matches!(common.origin, Some(Origin::Restored))
+        && common.handle == handle
+        && common.set == set;
     let id = *id;
     let transmit = state.get_mut(id)?;
     let is_unused = matches!(transmit.read, ReadState::Open)
@@ -672,7 +682,7 @@ fn check_restored_reader(
             &transmit.write,
             WriteState::HostReady { try_into, .. } if buffered_items(try_into) == Some(0)
         );
-    ensure!(is_same && is_unused, "{CHANGED}");
+    ensure!(is_same && is_unused, "{READER_CHANGED}");
     Ok(())
 }
 
@@ -851,6 +861,8 @@ impl Instance {
     /// Fails without changing anything when the image would lose state:
     ///
     /// * the store runs, has queued work, or is poisoned;
+    /// * the store has another component instance, because it could hold a copy
+    ///   of a stream or future of this one;
     /// * a task waits on a native stack, was called by a guest, runs in more
     ///   than one thread, or has already returned its result;
     /// * two tasks wait on the same waitable set;
@@ -1013,7 +1025,7 @@ impl Instance {
 
         // Whatever the image does not hold is still in one of these two: a
         // thread that the guest started, a stream or future that the host
-        // holds, a task of another instance, a transfer.
+        // holds, a transfer.
         let per_task = if cfg!(feature = "task-group-hook") {
             4 // task, thread, set for synchronous calls, task group
         } else {
@@ -1067,9 +1079,13 @@ impl Instance {
     /// after this function has returned or in a closure, because the store must
     /// be idle before.
     ///
-    /// The closures cannot call into this instance. A concurrent call fails, and
-    /// a synchronous call also poisons the store. An interceptor that hears of a
-    /// waiting write before this function returns cannot do so either.
+    /// The closures cannot call into this instance, and neither can an
+    /// interceptor that hears of a waiting write before this function returns.
+    /// Such a call fails. The restore fails too if a closure or interceptor has
+    /// poisoned the store, even if it does not report that: a failed synchronous
+    /// call and a failed [`Func::start_call_concurrent`] do this. A failed
+    /// [`TypedFunc::start_call_concurrent`](crate::component::TypedFunc::start_call_concurrent)
+    /// does not.
     ///
     /// # Continuing the tasks
     ///
@@ -1209,20 +1225,50 @@ impl Instance {
                 reads.push((read, *stream));
             }
         }
-        let mut waiting_ends = Vec::new();
+        // No end gets its handle before the last of these closures has run. A
+        // reader with a handle was then given to another instance.
+        let mut attached = Vec::new();
         let mut host_ends = host_ends.into_iter();
         for image in &image.host_ends {
-            let end = if image.state.is_done() {
-                self.restore_done_end(store, image)?
-            } else if let Some(host_end) = host_ends.next() {
-                self.restore_host_end(store, image, host_end.attach)?
-            } else {
+            if image.state.is_done() {
+                continue;
+            }
+            let Some(host_end) = host_ends.next() else {
                 bail_bug!("a checked end has no host's part");
             };
-            if let HostEndState::Readable { pending: Some(_) }
-            | HostEndState::Writable { pending: Some(_) } = image.state
-            {
-                waiting_ends.push((end, *image));
+            attached.push((self.attach_host_end(store, image, host_end.attach)?, *image));
+        }
+        let mut waiting_ends = Vec::new();
+        let mut readers = Vec::new();
+        for (end, image) in attached {
+            let (at_rest, is_waiting) = match image.state {
+                HostEndState::Readable { pending } => {
+                    (TransmitLocalState::Read { done: false }, pending.is_some())
+                }
+                HostEndState::Writable { pending } => {
+                    (TransmitLocalState::Write { done: false }, pending.is_some())
+                }
+                _ => bail_bug!("an end that is done has a host's part"),
+            };
+            let is_readable = matches!(at_rest, TransmitLocalState::Read { .. });
+            let local = if is_waiting {
+                waiting_ends.push((end, image));
+                TransmitLocalState::Busy
+            } else {
+                at_rest
+            };
+            if is_readable {
+                check_restored_reader(store, end, None, None)?;
+            }
+            self.insert_end(store, image.instance, image.ty, &image.end, end, local)?;
+            if is_readable {
+                let set = store.concurrent_state_mut()?.get_mut(end)?.common.set;
+                readers.push((end, image.end.handle, set));
+            }
+        }
+        for image in &image.host_ends {
+            if image.state.is_done() {
+                self.restore_done_end(store, image)?;
             }
         }
         for task in &image.tasks {
@@ -1246,10 +1292,18 @@ impl Instance {
         };
         if restored.tasks.is_empty() {
             restored.start_transfers(store)?;
-        } else {
-            store.concurrent_state_mut()?.suspended.restored = Some(restored);
         }
-        store.concurrent_state_mut()?.suspended.restoring = None;
+        // An interceptor of a write that has just started is the last code of
+        // the embedder that could have taken a reader.
+        for (end, handle, set) in readers {
+            check_restored_reader(store, end, Some(handle), set)?;
+            store.concurrent_state_mut()?.get_mut(end)?.common.origin = None;
+        }
+        let suspended = &mut store.concurrent_state_mut()?.suspended;
+        if !restored.tasks.is_empty() {
+            suspended.restored = Some(restored);
+        }
+        suspended.restoring = None;
         Ok(())
     }
 
@@ -1465,7 +1519,8 @@ impl Instance {
                     }
                 }
                 _ => {
-                    let host_id = state.host_end_id(if *id == write { read } else { write })?;
+                    let other = if *id == write { read } else { write };
+                    let host_id = state.host_end_id(other)?;
                     let (captured, transfers) = self.capture_host_end(
                         component.types(),
                         state.get_mut(transmit)?,
@@ -1477,6 +1532,13 @@ impl Instance {
                     ensure!(
                         host_id.is_some() || captured.is_done(),
                         "the other end of handle {} is in the host and has no identifier",
+                        place.handle
+                    );
+                    // Only the end that is left of a done one can still have
+                    // the handle of the guest that dropped it.
+                    ensure!(
+                        captured.is_done() || state.get_mut(other)?.common.handle.is_none(),
+                        "the other end of handle {} is in another instance",
                         place.handle
                     );
                     host.transfers += transfers;
@@ -2189,12 +2251,8 @@ impl Instance {
             .new_transmit(TransmitOrigin::guest(self.id().instance(), ty.index()))
     }
 
-    /// Creates the end of `image`, which is done, and returns it.
-    fn restore_done_end(
-        &self,
-        store: &mut StoreOpaque,
-        image: &HostEndImage,
-    ) -> Result<TableId<TransmitHandle>> {
+    /// Creates the end of `image`, which is done.
+    fn restore_done_end(&self, store: &mut StoreOpaque, image: &HostEndImage) -> Result<()> {
         let (write, read) = self.new_guest_transmit(store, image.ty)?;
         let state = store.concurrent_state_mut()?;
         let id = state.get_mut(read)?.state;
@@ -2207,36 +2265,29 @@ impl Instance {
             transmit.read = ReadState::Dropped;
             (write, TransmitLocalState::Write { done: true })
         };
-        self.insert_end(store, image.instance, image.ty, &image.end, end, local)?;
-        Ok(end)
+        self.insert_end(store, image.instance, image.ty, &image.end, end, local)
     }
 
-    /// Makes the host's part of `image` and returns the guest's end. The end is
-    /// busy if it has a waiting read or write, which starts when the tasks
-    /// continue.
-    fn restore_host_end(
+    /// Makes the host's part of `image` and returns the guest's end, which has
+    /// no handle yet.
+    fn attach_host_end(
         &self,
         store: &mut dyn VMStore,
         image: &HostEndImage,
         attach: AttachHostEnd,
     ) -> Result<TableId<TransmitHandle>> {
-        let (end, at_rest) = match attach {
-            AttachHostEnd::Produce(create) => (
-                create.into_inner()(store)?,
-                TransmitLocalState::Read { done: false },
-            ),
+        let end = match attach {
+            AttachHostEnd::Produce(create) => create.into_inner()(store)?,
             AttachHostEnd::Consume(accept) => {
                 let (write, read) = self.new_guest_transmit(store, image.ty)?;
                 accept.into_inner()(store, read)?;
-                (write, TransmitLocalState::Write { done: false })
+                write
             }
         };
-        let local = match image.state {
-            HostEndState::Readable { pending: Some(_) }
-            | HostEndState::Writable { pending: Some(_) } => TransmitLocalState::Busy,
-            _ => at_rest,
-        };
-        self.insert_end(store, image.instance, image.ty, &image.end, end, local)?;
+        ensure!(
+            store.may_enter(),
+            "a closure of a host end has poisoned the store"
+        );
         Ok(end)
     }
 
@@ -2286,6 +2337,10 @@ impl Instance {
         let interceptor = state.get_mut(id)?.write_interceptor.clone();
         if let Some(interceptor) = &interceptor {
             interceptor.take()?.write_started(store)?;
+            ensure!(
+                store.may_enter(),
+                "the start of a guest write has poisoned the store"
+            );
         }
         let state = store.concurrent_state_mut()?;
         let transmit = state.get_mut(id)?;
@@ -2588,7 +2643,8 @@ impl ConcurrentState {
         let WaitableCommon {
             event,
             set,
-            // A guest that dropped the end leaves this set.
+            // The caller checks this, because a guest that dropped the end
+            // leaves it set.
             handle: _,
             origin,
         } = &self.get_mut(end)?.common;

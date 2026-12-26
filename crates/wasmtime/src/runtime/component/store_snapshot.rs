@@ -34,6 +34,14 @@ impl StoreData {
     pub(crate) fn suspended_image_violations(&mut self) -> Vec<String> {
         let data = &mut self.components;
         let mut violations = data.embedder_violations();
+        // Sub-instances are not in this list, but instances whose instantiation
+        // failed are.
+        if data.instances.len() > 1 {
+            violations.push(format!(
+                "the store has {} component instances",
+                data.instances.len()
+            ));
+        }
         match &mut data.task_state {
             ComponentTaskState::NotConcurrent(_) => {
                 violations.push("the store has no concurrency support".into())
