@@ -699,9 +699,10 @@ impl<T> FutureReader<T> {
     /// reader goes to the guest. For a future of the guest it is what the
     /// embedder does with this reader, so set it before the reader is piped.
     ///
-    /// A future that goes to the guest and comes back keeps its identifier. The
-    /// embedder must set a new one each time that it takes the reader over, or
-    /// it cannot tell the new use from the old one.
+    /// A future of the host that goes to the guest and comes back keeps its
+    /// identifier. A future of the guest keeps it only until the guest reads
+    /// it. The embedder must set a new one each time that it takes the reader
+    /// over, or it cannot tell the new use from the old one.
     ///
     /// The reader must belong to `store`. As for the other methods of a reader,
     /// a wrong store is not always detected, and then another future or stream
@@ -726,8 +727,10 @@ impl<T> FutureReader<T> {
     /// identifier. A future that a guest made has no identifier when it first
     /// comes to the host.
     ///
-    /// The reader must belong to `store`, as for
-    /// [`FutureReader::set_host_end_id`].
+    /// The reader must belong to `store` and be the only one of this future. A
+    /// copy, as [`FutureAny`](crate::component::FutureAny) allows, is invalid
+    /// after the future was closed, and can then give the identifier of another
+    /// future.
     ///
     /// # Errors
     ///
