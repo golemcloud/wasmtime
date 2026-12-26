@@ -20,6 +20,14 @@
 //! stream without payload and leaves a read of it pending, so that another
 //! task can wake it with a write.
 //!
+//! Futures and streams whose other end is in the host are carried without the
+//! host's part. A producer or consumer is code of the embedder, so the image
+//! only says what the guest holds, and the embedder makes the host's part
+//! again, as it does for the effect of a host call. The bindings of `wasi:http`
+//! show which ends a guest keeps while it waits: the readable ends of a body
+//! and its trailers, and the writable end of the future that it gave to
+//! `consume-body`, which it writes only once it has read the body.
+//!
 //! The capture destructures each runtime structure without `..`, so a new
 //! field does not compile until this module carries it, refuses it, or states
 //! why it is at rest.
@@ -31,7 +39,7 @@ use crate::component::concurrent::{
     callback_code,
 };
 use crate::component::snapshot::{HandleTablesImage, InstanceHandlesImage, handle_slots};
-use crate::component::{Accessor, ComponentNamedList, Func};
+use crate::component::{Accessor, ComponentNamedList, Func, FutureReader, StreamReader};
 use crate::store::StoreId;
 use crate::vm::component::{AsyncSlot, CallContext, RESERVED_REP, TypedResourceIndex};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -63,8 +71,12 @@ pub struct SuspendedImage {
     /// The pending async-lowered host calls, in the order in which they
     /// started in the captured store. They start again in this order.
     pub calls: Vec<CallImage>,
-    /// The streams that have both ends in the guest.
+    /// The streams and futures that have both ends in the guest.
     pub streams: Vec<StreamImage>,
+    /// The guest's ends of streams and futures whose other end is not in the
+    /// guest, by instance and handle. Their waiting reads and writes start
+    /// again in this order.
+    pub host_ends: Vec<HostEndImage>,
 }
 
 /// What the captured store and its embedder know about a [`SuspendedImage`]
@@ -82,6 +94,18 @@ pub struct SuspendedLocals {
     /// [`RuntimeObserver`](crate::component::RuntimeObserver) saw, if there is
     /// an observer. With it, the embedder finds its own record of a call.
     pub activities: Vec<Option<RuntimeActivityId>>,
+    /// The identifier of the host's part of each of
+    /// [`SuspendedImage::host_ends`], from [`FutureReader::set_host_end_id`] or
+    /// [`StreamReader::set_host_end_id`]. Only an end without a host's part,
+    /// see [`HostEndState::is_done`], can have none.
+    pub host_ends: Vec<Option<u64>>,
+    /// The identifiers of the futures and streams that the guest has no end
+    /// of, in ascending order: the host holds the reader or has piped it into
+    /// a consumer.
+    ///
+    /// The image holds nothing of these. The embedder must carry them itself,
+    /// or discard the image if it cannot.
+    pub host_pairs: Vec<u64>,
 }
 
 /// A guest task that waits in its async callback.
@@ -149,14 +173,45 @@ pub struct LendImage {
     pub table: u32,
 }
 
-/// A stream that has both ends in the same (sub)component instance and
-/// carries no undelivered event.
+/// A stream or future table type of the component, which a handle has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransmitType {
+    /// The index of a stream table type.
+    Stream(u32),
+    /// The index of a future table type.
+    Future(u32),
+}
+
+impl From<TransmitIndex> for TransmitType {
+    fn from(ty: TransmitIndex) -> Self {
+        match ty {
+            TransmitIndex::Stream(ty) => TransmitType::Stream(ty.as_u32()),
+            TransmitIndex::Future(ty) => TransmitType::Future(ty.as_u32()),
+        }
+    }
+}
+
+impl TransmitType {
+    fn index(self) -> TransmitIndex {
+        match self {
+            TransmitType::Stream(ty) => TransmitIndex::Stream(TypeStreamTableIndex::from_u32(ty)),
+            TransmitType::Future(ty) => TransmitIndex::Future(TypeFutureTableIndex::from_u32(ty)),
+        }
+    }
+
+    fn is_future(self) -> bool {
+        matches!(self, TransmitType::Future(_))
+    }
+}
+
+/// A stream or future that has both ends in the same (sub)component instance
+/// and carries no undelivered event. No value of a future has been written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamImage {
     /// The runtime (sub)component instance that holds both handles.
     pub instance: u32,
-    /// The component's stream table type of both handles.
-    pub ty: u32,
+    /// The type of both handles.
+    pub ty: TransmitType,
     /// The writable end.
     pub write: StreamEndImage,
     /// The readable end.
@@ -165,7 +220,7 @@ pub struct StreamImage {
     pub pending_read: Option<StreamReadImage>,
 }
 
-/// The guest handle of one end of a stream.
+/// The guest handle of one end of a stream or future.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamEndImage {
     /// The guest handle.
@@ -174,7 +229,7 @@ pub struct StreamEndImage {
     pub set: Option<u32>,
 }
 
-/// A guest read that waits for a write.
+/// A guest read of a stream or future that waits for a write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamReadImage {
     /// The position in [`SuspendedImage::tasks`] of the task that reads.
@@ -183,8 +238,74 @@ pub struct StreamReadImage {
     pub options: u32,
     /// The guest's buffer in linear memory.
     pub address: u32,
-    /// The number of items that fit into the buffer.
+    /// The number of items that fit into the buffer, which is 1 for a future.
     pub count: u32,
+}
+
+/// A guest write to a stream or future that waits for the host, which has
+/// taken nothing of it.
+///
+/// The runtime needs no task to complete a write, so the task that wrote may
+/// have exited and the image does not name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamWriteImage {
+    /// The component's index of the canonical options of the write.
+    pub options: u32,
+    /// The guest's buffer in linear memory.
+    pub address: u32,
+    /// The number of items in the buffer, which is 1 for a future.
+    pub count: u32,
+}
+
+/// The guest's end of a stream or future whose other end is not in the guest.
+///
+/// Unless it is done, the embedder makes the host's part again with one of
+/// the methods of this type, which gives a [`HostEnd`] for
+/// [`Instance::restore_suspended`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostEndImage {
+    /// The runtime (sub)component instance that holds the handle.
+    pub instance: u32,
+    /// The type of the handle.
+    pub ty: TransmitType,
+    /// The guest's end.
+    pub end: StreamEndImage,
+    /// Which end it is, and what it does.
+    pub state: HostEndState,
+}
+
+/// The state of a [`HostEndImage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostEndState {
+    /// The guest reads what a producer of the host writes.
+    Readable {
+        /// The read that waits for the producer.
+        pending: Option<StreamReadImage>,
+    },
+    /// The guest writes to the host.
+    Writable {
+        /// The write that waits for the host.
+        pending: Option<StreamWriteImage>,
+    },
+    /// A readable end that has given everything, and the guest knows it: the
+    /// writer of the stream is gone, or the value of the future was read. The
+    /// guest can only drop it.
+    ReadableDone,
+    /// A writable end that takes nothing more, and the guest knows it: the
+    /// reader of the stream is gone, or the future has its value. The guest
+    /// can only drop it.
+    WritableDone,
+}
+
+impl HostEndState {
+    /// Whether the end has no host's part anymore, so that a restore takes no
+    /// [`HostEnd`] for it.
+    pub fn is_done(&self) -> bool {
+        matches!(
+            self,
+            HostEndState::ReadableDone | HostEndState::WritableDone
+        )
+    }
 }
 
 /// Where a waitable came from, as far as an image needs it.
@@ -205,6 +326,21 @@ pub(crate) enum Origin {
     /// The number of the export call whose task made the last read of this
     /// readable end. It is `None` for a task that the host did not call.
     Read(Option<u64>),
+    /// The embedder's identifier of the host's part of a future or stream, on
+    /// the end that the host holds.
+    HostEnd(u64),
+}
+
+/// The number of items that a producer of the host has produced and the reader
+/// has not taken yet. The `try_into` function of a host writer answers this
+/// type itself instead of asking its producer.
+pub(super) struct BufferedItems(pub(super) usize);
+
+/// Returns the number of buffered items of a host writer, or `None` if it is
+/// piped into a consumer.
+fn buffered_items(try_into: &TryInto) -> Option<usize> {
+    let items = try_into(TypeId::of::<BufferedItems>())?;
+    Some(items.downcast_ref::<BufferedItems>()?.0)
 }
 
 /// An async-lowered host call that did not complete at once.
@@ -261,6 +397,8 @@ struct RestoredTasks {
     calls: Vec<ReissuedCall>,
     /// The pending reads, with the readable end of each.
     reads: Vec<(TableId<TransmitHandle>, StreamImage)>,
+    /// The ends with a waiting read or write of the host's part.
+    host_ends: Vec<(TableId<TransmitHandle>, HostEndImage)>,
     /// The threads of the export calls so far, which belong to the first
     /// `tasks`. There are always fewer of them than tasks.
     threads: Vec<QualifiedThreadId>,
@@ -353,6 +491,164 @@ impl CallImage {
                     start(token.as_context_mut(store), call, instance)
                 }))
             },
+        }
+    }
+}
+
+type CreateReader = Box<dyn FnOnce(&mut dyn VMStore) -> Result<TableId<TransmitHandle>> + Send>;
+type AcceptReader = Box<dyn FnOnce(&mut dyn VMStore, TableId<TransmitHandle>) -> Result<()> + Send>;
+
+/// Makes the host's part of a [`HostEndImage`].
+enum AttachHostEnd {
+    /// Returns the reader that takes the place of the guest's readable end.
+    Produce(AlwaysMut<CreateReader>),
+    /// Gets the readable end of what the guest writes.
+    Consume(AlwaysMut<AcceptReader>),
+}
+
+/// The guest's end of a future or stream of an image together with the
+/// embedder's new part of it, for [`Instance::restore_suspended`].
+pub struct HostEnd {
+    image: HostEndImage,
+    store: StoreId,
+    is_future: bool,
+    typecheck: fn(Option<&InterfaceType>, &InstanceType<'_>) -> Result<()>,
+    attach: AttachHostEnd,
+}
+
+impl HostEndImage {
+    /// Gives this readable end of a future the reader that `create` returns,
+    /// which must be a new one from [`FutureReader::new`].
+    ///
+    /// `create` runs in [`Instance::restore_suspended`]. It must do what the
+    /// embedder does with each reader that it gives to a guest, such as
+    /// [`FutureReader::set_host_end_id`] and
+    /// [`FutureReader::register_terminal_observer`]. The producer is first
+    /// polled when the guest reads, or after the tasks have continued if a
+    /// read already waits.
+    pub fn produce_future<T: 'static, R: ComponentType + 'static>(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        create: impl FnOnce(StoreContextMut<'_, T>) -> Result<FutureReader<R>> + Send + 'static,
+    ) -> HostEnd {
+        self.attach::<T, R>(store, true, |token| {
+            AttachHostEnd::Produce(AlwaysMut::new(Box::new(move |store| {
+                Ok(create(token.as_context_mut(store))?.id())
+            })))
+        })
+    }
+
+    /// Like [`HostEndImage::produce_future`] for a readable end of a stream.
+    ///
+    /// The guest has every item that the captured producer gave to its
+    /// [`Destination`](crate::component::Destination), so the new producer
+    /// starts with the next one.
+    pub fn produce_stream<T: 'static, R: ComponentType + 'static>(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        create: impl FnOnce(StoreContextMut<'_, T>) -> Result<StreamReader<R>> + Send + 'static,
+    ) -> HostEnd {
+        self.attach::<T, R>(store, false, |token| {
+            AttachHostEnd::Produce(AlwaysMut::new(Box::new(move |store| {
+                Ok(create(token.as_context_mut(store))?.id())
+            })))
+        })
+    }
+
+    /// Gives `accept` the reader of what the guest writes to this future.
+    ///
+    /// `accept` runs in [`Instance::restore_suspended`]. It does what the
+    /// embedder did with the captured reader: set an identifier, register an
+    /// interceptor, and then pipe or keep it. A waiting write starts again
+    /// after the tasks have continued. An interceptor gets a new
+    /// [`write_started`](crate::component::GuestWriteInterceptor::write_started)
+    /// for it.
+    pub fn consume_future<T: 'static, R: ComponentType + 'static>(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        accept: impl FnOnce(StoreContextMut<'_, T>, FutureReader<R>) -> Result<()> + Send + 'static,
+    ) -> HostEnd {
+        self.attach::<T, R>(store, true, |token| {
+            AttachHostEnd::Consume(AlwaysMut::new(Box::new(move |store, id| {
+                accept(token.as_context_mut(store), FutureReader::new_(id))
+            })))
+        })
+    }
+
+    /// Like [`HostEndImage::consume_future`] for a writable end of a stream.
+    pub fn consume_stream<T: 'static, R: ComponentType + 'static>(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        accept: impl FnOnce(StoreContextMut<'_, T>, StreamReader<R>) -> Result<()> + Send + 'static,
+    ) -> HostEnd {
+        self.attach::<T, R>(store, false, |token| {
+            AttachHostEnd::Consume(AlwaysMut::new(Box::new(move |store, id| {
+                accept(token.as_context_mut(store), StreamReader::new_(id))
+            })))
+        })
+    }
+
+    fn attach<T: 'static, R: ComponentType>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        is_future: bool,
+        attach: impl FnOnce(StoreToken<T>) -> AttachHostEnd,
+    ) -> HostEnd {
+        let store = store.as_context_mut();
+        HostEnd {
+            image: *self,
+            store: store.0.id(),
+            is_future,
+            typecheck: types::typecheck_payload::<R>,
+            attach: attach(StoreToken::new(store)),
+        }
+    }
+}
+
+impl<T> FutureReader<T> {
+    /// Identifies the host's part of this future for
+    /// [`Instance::capture_suspended`], which refuses a future with a part in
+    /// the host that has no identifier.
+    ///
+    /// For a future of the host this is the producer, so set it before the
+    /// reader goes to the guest. For a future of the guest it is what the
+    /// embedder does with this reader, so set it before the reader is piped.
+    ///
+    /// The capture returns `id` in [`SuspendedLocals`] and gives it no meaning.
+    /// The embedder should not use one twice in a store. A later call replaces
+    /// the identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this future has already been closed.
+    pub fn set_host_end_id(&mut self, mut store: impl AsContextMut, id: u64) -> Result<()> {
+        set_host_end_id(store.as_context_mut().0, self.id(), id)
+    }
+}
+
+impl<T> StreamReader<T> {
+    /// Like [`FutureReader::set_host_end_id`] for a stream.
+    pub fn set_host_end_id(&mut self, mut store: impl AsContextMut, id: u64) -> Result<()> {
+        set_host_end_id(store.as_context_mut().0, self.id(), id)
+    }
+}
+
+fn set_host_end_id(store: &mut StoreOpaque, read: TableId<TransmitHandle>, id: u64) -> Result<()> {
+    let state = store.concurrent_state_mut()?;
+    let transmit = state.get_mut(read)?.state;
+    let end = state.get_mut(transmit)?.host_end();
+    state.get_mut(end)?.common.origin = Some(Origin::HostEnd(id));
+    Ok(())
+}
+
+impl TransmitState {
+    /// The end that the host holds if one end is not in the guest. A guest can
+    /// only pass on the readable end, so the host writes what it created and
+    /// reads everything else.
+    fn host_end(&self) -> TableId<TransmitHandle> {
+        match self.origin {
+            TransmitOrigin::Host { typecheck: _ } => self.write_handle,
+            TransmitOrigin::GuestFuture(..) | TransmitOrigin::GuestStream(..) => self.read_handle,
         }
     }
 }
@@ -455,7 +751,18 @@ impl Instance {
     /// `host_futures` is the number of futures that the embedder itself has in
     /// the store, such as tasks of [`Accessor::spawn`]. The image does not
     /// hold them. The capture fails when the store has any other future that
-    /// is not a call in the image.
+    /// is not a call in the image or a transfer of an identified future or
+    /// stream. The embedder does not count those.
+    ///
+    /// # Futures and streams of the host
+    ///
+    /// The host's part of a future or stream is a producer, a consumer or a
+    /// reader that the embedder holds. The image does not hold it, nor its
+    /// observers and interceptors. The embedder identifies each one with
+    /// [`FutureReader::set_host_end_id`] or [`StreamReader::set_host_end_id`],
+    /// finds it in [`SuspendedLocals`], and carries what it needs to make it
+    /// again. An end that is done, see [`HostEndState::is_done`], needs no
+    /// identifier.
     ///
     /// [`SuspendedLocals`] is for the embedder that captures. If it ignores a
     /// context of a task in there, the image loses it.
@@ -469,16 +776,25 @@ impl Instance {
     ///   than one thread, or has already returned its result;
     /// * two tasks wait on the same waitable set;
     /// * an event has not been delivered to the guest yet;
-    /// * a handle is borrowed, or is a future, a guest subtask, an error
-    ///   context, or a stream end that is not at rest or whose other end is not
-    ///   in the same (sub)component instance;
+    /// * a handle is borrowed, or is a guest subtask or an error context;
+    /// * a stream or future has both ends in the guest, but in different
+    ///   (sub)component instances, or has a pending write, a written value or a
+    ///   dropped end that the guest does not know of;
+    /// * the host's part of a stream or future has no identifier;
+    /// * a producer of the host has produced items that the guest has not
+    ///   read, or the host has taken a part of a pending write;
+    /// * a read or write is cancelled but has not settled, or the host has
+    ///   dropped the reader of a stream or future and the guest does not know;
+    /// * a guest wrote to a future before the host piped its reader, and that
+    ///   write still waits;
     /// * an `own` handle is lent to anything but the pending host calls in the
     ///   image;
     /// * a host call has completed or is cancelled but its handle still
     ///   exists, holds a `borrow` handle, or borrows a resource of the host;
     /// * a pending host call got a borrow that the guest itself had only
     ///   borrowed, even if the guest has dropped its `borrow` handle since;
-    /// * a pending host call or stream read was made by a task that has exited;
+    /// * a pending host call, or read of a stream or future, was made by a task
+    ///   that has exited;
     /// * the context of a task was replaced or cleared while one of its host
     ///   calls was pending, because that call still has the old one.
     ///
@@ -588,7 +904,9 @@ impl Instance {
             .collect();
         image.sets.sort_by_key(|set| (set.instance, set.handle));
 
-        self.capture_streams(store, &handles, &sets, &positions, &mut image)?;
+        let host = self.capture_streams(store, &handles, &sets, &positions, &mut image)?;
+        locals.host_ends = host.ends;
+        locals.host_pairs = host.pairs;
 
         let component = self.id().get(store).component().clone();
         let state = store.concurrent_state_mut()?;
@@ -624,7 +942,8 @@ impl Instance {
         let expected = image.tasks.len() * per_task
             + image.sets.len()
             + image.calls.len()
-            + image.streams.len() * 3; // state and both ends
+            // state and both ends
+            + (image.streams.len() + image.host_ends.len() + locals.host_pairs.len()) * 3;
         let entries = state.table.get_mut().iter_mut().count();
         if entries != expected {
             bail!(
@@ -633,11 +952,12 @@ impl Instance {
             );
         }
         let futures = state.futures_mut()?.len();
-        if futures != image.calls.len() + host_futures {
+        if futures != image.calls.len() + host.transfers + host_futures {
             bail!(
                 "the store has {futures} pending host future(s), but the image has {} call(s) and \
-                 the embedder declares {host_futures} future(s)",
-                image.calls.len()
+                 {} transfer(s), and the embedder declares {host_futures} future(s)",
+                image.calls.len(),
+                host.transfers
             );
         }
         Ok((HandleTablesImage { instances: tables }, image, locals))
@@ -659,6 +979,14 @@ impl Instance {
     /// `calls` has one entry for each of [`SuspendedImage::calls`], in the
     /// same order.
     ///
+    /// `host_ends` has one entry for each of [`SuspendedImage::host_ends`] that
+    /// is not done, in the same order. Their closures run in this order before
+    /// this function returns, and after every check of the arguments. The
+    /// embedder also makes the futures and streams of
+    /// [`SuspendedLocals::host_pairs`] and its own futures again. It does this
+    /// after this function has returned or in a closure, because the store must
+    /// be idle before.
+    ///
     /// # Continuing the tasks
     ///
     /// The embedder then makes one concurrent export call for each task, in the
@@ -668,9 +996,18 @@ impl Instance {
     ///
     /// No task runs, and no host call starts, until the last of these calls is
     /// made. The event loop then continues all tasks together: each waits
-    /// again, and after that the host calls start in the order of `calls`, each
-    /// as the task that made it. A concurrent call after the last task is an
-    /// ordinary new call, and runs after that.
+    /// again, then the waiting reads and writes of `host_ends` start in their
+    /// order, and then the host calls in the order of `calls`, each as the task
+    /// that made it. A concurrent call after the last task is an ordinary new
+    /// call, and runs after that.
+    ///
+    /// The event loop first polls the producers and consumers of `host_ends`
+    /// when all of this has started, in no particular order among themselves
+    /// and the effects of `calls`. No guest task is current then. One that is
+    /// ready at once completes the read or write with an event, because the
+    /// guest already knows it as pending. If the image has no tasks, its waiting
+    /// writes start before this function returns, and the event loop polls
+    /// their consumers when it runs next.
     ///
     /// The embedder must therefore be able to make every continuing call before
     /// any of `calls` has started. If it needs the progress of one of `calls`
@@ -730,10 +1067,12 @@ impl Instance {
     ///
     /// Fails without changing this instance when it is not idle, when `image`
     /// has an index or address out of bounds or inconsistent handles, or when
-    /// `contexts` or `calls` do not match. This does not prove that the image
-    /// is from this component, see [`SuspendedImage`]. An error after these
-    /// checks, such as a failed allocation, can leave the instance with a part
-    /// of the image. The embedder must drop the store then.
+    /// `contexts`, `calls` or `host_ends` do not match, which includes the
+    /// payload type of an end. This does not prove that the image is from this
+    /// component, see [`SuspendedImage`]. An error after these checks, such as
+    /// a failed allocation or an error of a closure of `host_ends`, can leave
+    /// the instance with a part of the image. The embedder must drop the store
+    /// then.
     ///
     /// # Panics
     ///
@@ -744,6 +1083,7 @@ impl Instance {
         image: &SuspendedImage,
         contexts: Vec<Option<Arc<dyn Any + Send + Sync>>>,
         calls: Vec<ReissuedCall>,
+        host_ends: Vec<HostEnd>,
     ) -> Result<()> {
         let mut store = store.as_context_mut();
         let mut violations = self.runtime_image_violations(&mut store);
@@ -762,6 +1102,7 @@ impl Instance {
         );
         self.check_image(store, image)?;
         self.check_calls(store, image, &calls)?;
+        self.check_host_ends(store, image, &host_ends)?;
 
         for set in &image.sets {
             let rep = store
@@ -781,6 +1122,22 @@ impl Instance {
                 reads.push((read, *stream));
             }
         }
+        let mut waiting_ends = Vec::new();
+        let mut host_ends = host_ends.into_iter();
+        for image in &image.host_ends {
+            let end = if image.state.is_done() {
+                self.restore_done_end(store, image)?
+            } else if let Some(host_end) = host_ends.next() {
+                self.restore_host_end(store, image, host_end.attach)?
+            } else {
+                bail_bug!("a checked end has no host's part");
+            };
+            if let HostEndState::Readable { pending: Some(_) }
+            | HostEndState::Writable { pending: Some(_) } = image.state
+            {
+                waiting_ends.push((end, *image));
+            }
+        }
         for task in &image.tasks {
             let (state, counter) = store.instance_state_and_handle_counter(
                 self.runtime_instance(RuntimeComponentInstanceIndex::from_u32(task.instance)),
@@ -791,17 +1148,21 @@ impl Instance {
             let place = (image_task(&image.tasks, call.task)?.instance, call.handle);
             self.insert_async(store, place, AsyncSlot::HostTask { rep: RESERVED_REP })?;
         }
-        if !image.tasks.is_empty() {
-            store.concurrent_state_mut()?.suspended.restored = Some(RestoredTasks {
-                owner: *self,
-                tasks: image.tasks.clone(),
-                contexts,
-                calls,
-                reads,
-                threads: Vec::new(),
-            });
+        let restored = RestoredTasks {
+            owner: *self,
+            tasks: image.tasks.clone(),
+            contexts,
+            calls,
+            reads,
+            host_ends: waiting_ends,
+            threads: Vec::new(),
+        };
+        if restored.tasks.is_empty() {
+            restored.start_transfers(store)
+        } else {
+            store.concurrent_state_mut()?.suspended.restored = Some(restored);
+            Ok(())
         }
-        Ok(())
     }
 
     fn instance_count(&self, store: &mut StoreOpaque) -> Result<u32> {
@@ -939,7 +1300,8 @@ impl Instance {
         Ok((seq, image, embedder_context))
     }
 
-    /// Captures the streams in `handles` into `image`.
+    /// Captures the streams and futures in `handles` into `image`, and finds
+    /// those that only the host holds.
     fn capture_streams(
         &self,
         store: &mut StoreOpaque,
@@ -947,141 +1309,398 @@ impl Instance {
         sets: &SetHandles,
         tasks: &TaskPositions,
         image: &mut SuspendedImage,
-    ) -> Result<()> {
+    ) -> Result<CapturedHostEnds> {
         let component = self.id().get(store).component().clone();
-        let types = component.types();
         let state = store.concurrent_state_mut()?;
-        let mut ends = BTreeMap::new();
+        let mut ends = GuestEnds::new();
         for (place, slot) in handles {
-            if let AsyncSlot::Stream {
-                ty,
-                rep,
-                state: local,
-            } = slot
-            {
-                ends.insert(TableId::<TransmitHandle>::new(*rep), (*place, *ty, local));
-            }
-        }
-        for (end, &((instance, handle), ty, local)) in &ends {
-            let TransmitHandle { common, state: id } = state.get_mut(*end)?;
-            let set = captured_set(common, (instance, handle), sets)?;
-            let id = *id;
-            let read_handle = state.get_mut(id)?.read_handle;
-            let read_origin = state.get_mut(read_handle)?.common.origin;
-            let TransmitState {
-                write_handle,
-                read_handle,
-                write,
-                read,
-                done,
-                terminal_observer,
-                read_observer,
-                write_observer,
-                write_interceptor,
-                pending_write_consumer,
-                native_reader_dropped,
-                read_cancelled,
-                origin,
-            } = state.get_mut(id)?;
-            let (write_handle, read_handle) = (*write_handle, *read_handle);
-            let other = if *end == write_handle {
-                read_handle
-            } else {
-                write_handle
+            let (ty, rep, local) = match slot {
+                AsyncSlot::Stream { ty, rep, state } => (TransmitIndex::Stream(*ty), rep, state),
+                AsyncSlot::Future { ty, rep, state } => (TransmitIndex::Future(*ty), rep, state),
+                AsyncSlot::HostTask { .. } | AsyncSlot::WaitableSet { .. } => continue,
             };
-            let Some(&((other_instance, other_handle), other_ty, other_local)) = ends.get(&other)
-            else {
-                bail!("the other end of stream {handle} is in the host");
-            };
-            if other_instance != instance {
-                bail!("the other end of stream {handle} is in another sub-instance");
-            }
-            if *end == read_handle {
-                continue; // The writable end captures both.
-            }
-            ensure!(
-                matches!(local, TransmitLocalState::Write { done: false })
-                    && matches!(write, WriteState::Open)
-                    && !*done,
-                "stream {handle} has a pending write or a dropped end"
-            );
-            ensure!(
-                terminal_observer.is_none()
-                    && read_observer.is_none()
-                    && write_observer.is_none()
-                    && write_interceptor.is_none()
-                    && pending_write_consumer.is_none()
-                    && !*native_reader_dropped,
-                "the host observes stream {handle}"
-            );
-            ensure!(
-                other_ty == ty
-                    && matches!(
-                        origin,
-                        TransmitOrigin::GuestStream(id, origin_ty)
-                            if *id == self.id().instance() && *origin_ty == ty
-                    ),
-                "stream {handle} was made by another instance"
-            );
-            let pending_read = match (read, other_local) {
-                // The flag is left over from an earlier read, and the next
-                // read clears it.
-                (ReadState::Open, TransmitLocalState::Read { done: false }) => None,
-                (
-                    ReadState::GuestReady {
-                        ty: read_ty,
-                        caller_instance,
-                        caller_thread,
-                        flat_abi,
-                        instance: read_instance,
-                        options,
-                        address,
-                        count,
-                        handle: read_guest_handle,
-                    },
-                    TransmitLocalState::Busy,
-                ) => {
-                    ensure!(
-                        matches!(read_ty, TransmitIndex::Stream(read_ty) if *read_ty == ty)
-                            && caller_instance.as_u32() == instance
-                            && *flat_abi == stream_flat_abi(types, ty)
-                            && read_instance.id() == self.id()
-                            && *read_guest_handle == other_handle
-                            && !*read_cancelled,
-                        "the read of stream {other_handle} is not at rest"
-                    );
-                    let caller = match read_origin {
-                        Some(Origin::Read(caller)) => caller,
-                        _ => None,
-                    };
-                    let Some(task) = task_position(tasks, caller, *caller_thread) else {
-                        bail!("stream {other_handle} is read by a task that has exited");
-                    };
-                    Some(StreamReadImage {
-                        task,
-                        options: options.as_u32(),
-                        address: u32::try_from(*address)?,
-                        count: count.as_u32(),
-                    })
-                }
-                _ => bail!("stream {other_handle} has a dropped end or a read of the host"),
-            };
-            let read_common = &state.get_mut(read_handle)?.common;
-            image.streams.push(StreamImage {
-                instance,
-                ty: ty.as_u32(),
-                write: StreamEndImage { handle, set },
-                read: StreamEndImage {
-                    handle: other_handle,
-                    set: captured_set(read_common, (instance, other_handle), sets)?,
+            ends.insert(
+                TableId::new(*rep),
+                GuestEnd {
+                    place: *place,
+                    ty: ty.into(),
+                    local,
                 },
-                pending_read,
-            });
+            );
+        }
+        let mut host = CapturedHostEnds::default();
+        let mut host_ends = Vec::new();
+        for (id, end) in &ends {
+            let TransmitHandle {
+                common,
+                state: transmit,
+            } = state.get_mut(*id)?;
+            let place = StreamEndImage {
+                handle: end.place.1,
+                set: captured_set(common, end.place, sets)?,
+            };
+            let transmit = *transmit;
+            let (write, read) = {
+                let transmit = state.get_mut(transmit)?;
+                (transmit.write_handle, transmit.read_handle)
+            };
+            let read_end = state.get_mut(read)?;
+            let read_origin = read_end.common.origin;
+            match (ends.get(&write), ends.get(&read)) {
+                (Some(writer), Some(reader)) => {
+                    // The writable end captures both.
+                    if *id == write {
+                        let read = StreamEndImage {
+                            handle: reader.place.1,
+                            set: captured_set(&read_end.common, reader.place, sets)?,
+                        };
+                        let pending_read = self.capture_pair(
+                            component.types(),
+                            state.get_mut(transmit)?,
+                            (writer, reader),
+                            read_origin,
+                            tasks,
+                        )?;
+                        image.streams.push(StreamImage {
+                            instance: writer.place.0,
+                            ty: writer.ty,
+                            write: place,
+                            read,
+                            pending_read,
+                        });
+                    }
+                }
+                _ => {
+                    let host_id = state.host_end_id(if *id == write { read } else { write })?;
+                    let (captured, transfers) = self.capture_host_end(
+                        component.types(),
+                        state.get_mut(transmit)?,
+                        *id == read,
+                        end,
+                        read_origin,
+                        tasks,
+                    )?;
+                    ensure!(
+                        host_id.is_some() || captured.is_done(),
+                        "the other end of handle {} is in the host and has no identifier",
+                        place.handle
+                    );
+                    host.transfers += transfers;
+                    host_ends.push((
+                        HostEndImage {
+                            instance: end.place.0,
+                            ty: end.ty,
+                            end: place,
+                            state: captured,
+                        },
+                        host_id,
+                    ));
+                }
+            }
         }
         image
             .streams
             .sort_by_key(|stream| (stream.instance, stream.write.handle));
-        Ok(())
+        host_ends.sort_by_key(|(end, _)| (end.instance, end.end.handle));
+        (image.host_ends, host.ends) = host_ends.into_iter().unzip();
+        state.capture_host_pairs(&ends, &mut host)?;
+        Ok(host)
+    }
+
+    /// Checks that a stream or future with both ends in the guest is at rest,
+    /// and returns its pending read.
+    fn capture_pair(
+        &self,
+        types: &ComponentTypes,
+        transmit: &TransmitState,
+        (writer, reader): (&GuestEnd<'_>, &GuestEnd<'_>),
+        read_origin: Option<Origin>,
+        tasks: &TaskPositions,
+    ) -> Result<Option<StreamReadImage>> {
+        let TransmitState {
+            write_handle: _,
+            read_handle: _,
+            write,
+            read,
+            done,
+            terminal_observer,
+            read_observer,
+            write_observer,
+            write_interceptor,
+            pending_write_consumer,
+            native_reader_dropped,
+            read_cancelled,
+            origin,
+        } = transmit;
+        let handle = writer.place.1;
+        ensure!(
+            writer.place.0 == reader.place.0,
+            "the other end of handle {handle} is in another sub-instance"
+        );
+        ensure!(
+            matches!(writer.local, TransmitLocalState::Write { done: false })
+                && matches!(write, WriteState::Open)
+                && !*done,
+            "handle {handle} has a pending or completed write, or a dropped end"
+        );
+        ensure!(
+            terminal_observer.is_none()
+                && read_observer.is_none()
+                && write_observer.is_none()
+                && write_interceptor.is_none()
+                && pending_write_consumer.is_none()
+                && !*native_reader_dropped,
+            "the host observes the stream or future of handle {handle}"
+        );
+        ensure!(
+            writer.ty == reader.ty && self.created(origin, writer.ty),
+            "the stream or future of handle {handle} was made by another instance"
+        );
+        self.capture_read(types, read, *read_cancelled, reader, read_origin, tasks)
+    }
+
+    /// Captures the guest's `end` of a stream or future whose other end is not
+    /// in the guest, together with the number of its futures in the store.
+    fn capture_host_end(
+        &self,
+        types: &ComponentTypes,
+        transmit: &TransmitState,
+        is_readable: bool,
+        end: &GuestEnd<'_>,
+        read_origin: Option<Origin>,
+        tasks: &TaskPositions,
+    ) -> Result<(HostEndState, usize)> {
+        let TransmitState {
+            write_handle: _,
+            read_handle: _,
+            write,
+            read,
+            done,
+            terminal_observer,
+            read_observer,
+            write_observer,
+            write_interceptor,
+            // Set while an interceptor waits for the host to pipe the reader.
+            // The embedder does both again.
+            pending_write_consumer: _,
+            native_reader_dropped,
+            read_cancelled,
+            origin,
+        } = transmit;
+        let GuestEnd {
+            place: (instance, handle),
+            ty,
+            local,
+        } = *end;
+
+        // What is left of the host's part of such an end never runs again.
+        let is_done = match local {
+            TransmitLocalState::Read { done: local_done } => {
+                matches!(read, ReadState::Open)
+                    && match ty {
+                        TransmitType::Future(_) => *done,
+                        TransmitType::Stream(_) => {
+                            *local_done && matches!(write, WriteState::Dropped)
+                        }
+                    }
+            }
+            TransmitLocalState::Write { done: local_done } => {
+                matches!(write, WriteState::Open)
+                    && match ty {
+                        TransmitType::Future(_) => *done,
+                        TransmitType::Stream(_) => {
+                            *local_done && matches!(read, ReadState::Dropped)
+                        }
+                    }
+            }
+            TransmitLocalState::Busy => false,
+        };
+        if is_done {
+            ensure!(
+                terminal_observer.is_none() && read_observer.is_none() && write_observer.is_none(),
+                "an observer of handle {handle}, which is done, has not been called"
+            );
+            let state = if is_readable {
+                HostEndState::ReadableDone
+            } else {
+                HostEndState::WritableDone
+            };
+            return Ok((state, 0));
+        }
+
+        // The embedder registers the observers and interceptors again.
+        if is_readable {
+            let WriteState::HostReady {
+                produce: _,
+                try_into,
+                guest_offset,
+                cancel,
+                cancel_waker: _,
+            } = write
+            else {
+                bail!("the writer of handle {handle} is gone, and the guest does not know");
+            };
+            ensure!(
+                !*done && !*cancel && *guest_offset == 0,
+                "the read of handle {handle} is cancelled or partly complete"
+            );
+            let pending =
+                self.capture_read(types, read, *read_cancelled, end, read_origin, tasks)?;
+            // A producer that has to wait has no items, and is in use.
+            if pending.is_none() {
+                match buffered_items(try_into) {
+                    Some(0) => {}
+                    Some(items) => bail!(
+                        "the host has produced {items} item(s) for handle {handle} that the guest \
+                         has not read"
+                    ),
+                    None => bail_bug!("the producer of handle {handle} is in use"),
+                }
+            }
+            let transfers = usize::from(pending.is_some());
+            return Ok((HostEndState::Readable { pending }, transfers));
+        }
+
+        let is_piped = match read {
+            // The host holds the reader.
+            ReadState::Open => false,
+            ReadState::HostReady {
+                consume: _,
+                guest_offset,
+                cancel,
+                cancel_waker: _,
+            } => {
+                ensure!(
+                    !*cancel && *guest_offset == 0,
+                    "the write of handle {handle} is cancelled or partly complete"
+                );
+                true
+            }
+            _ => bail!("the reader of handle {handle} is gone, and the guest does not know"),
+        };
+        ensure!(
+            !*native_reader_dropped,
+            "the consumer of handle {handle} is gone, and the guest does not know"
+        );
+        ensure!(
+            self.created(origin, ty),
+            "the stream or future of handle {handle} was made by another instance"
+        );
+        let pending = match (write, local) {
+            (WriteState::Open, TransmitLocalState::Write { done: false }) => None,
+            (
+                WriteState::GuestReady {
+                    instance: write_instance,
+                    caller,
+                    ty: write_ty,
+                    flat_abi,
+                    options,
+                    address,
+                    count,
+                    handle: write_handle,
+                },
+                TransmitLocalState::Busy,
+            ) => {
+                ensure!(
+                    TransmitType::from(*write_ty) == ty
+                        && caller.as_u32() == instance
+                        && *flat_abi == transmit_flat_abi(types, *write_ty)
+                        && write_instance.id() == self.id()
+                        && *write_handle == handle,
+                    "the write of handle {handle} is not at rest"
+                );
+                // A restored write starts at the host's part that is there
+                // then. This decides whether the guest may write to the future
+                // again after it has cancelled the write.
+                ensure!(
+                    *done == (ty.is_future() && is_piped && write_interceptor.is_none()),
+                    "the write of handle {handle} started before the host piped the reader"
+                );
+                Some(StreamWriteImage {
+                    options: options.as_u32(),
+                    address: u32::try_from(*address)?,
+                    count: count.as_u32(),
+                })
+            }
+            _ => bail!("handle {handle} is not at rest"),
+        };
+        let transfers = usize::from(is_piped && pending.is_some());
+        Ok((HostEndState::Writable { pending }, transfers))
+    }
+
+    /// Returns the pending guest read in `read`, the state of the guest's
+    /// readable end `reader`.
+    fn capture_read(
+        &self,
+        types: &ComponentTypes,
+        read: &ReadState,
+        read_cancelled: bool,
+        reader: &GuestEnd<'_>,
+        read_origin: Option<Origin>,
+        tasks: &TaskPositions,
+    ) -> Result<Option<StreamReadImage>> {
+        let GuestEnd {
+            place: (reader_instance, reader_handle),
+            ty: reader_ty,
+            local,
+        } = *reader;
+        let ReadState::GuestReady {
+            ty,
+            caller_instance,
+            caller_thread,
+            flat_abi,
+            instance,
+            options,
+            address,
+            count,
+            handle,
+        } = read
+        else {
+            // The cancellation flag is left over from an earlier read, and the
+            // next read clears it.
+            ensure!(
+                matches!(
+                    (read, local),
+                    (ReadState::Open, TransmitLocalState::Read { done: false })
+                ),
+                "handle {reader_handle} has a dropped end or a read of the host"
+            );
+            return Ok(None);
+        };
+        ensure!(
+            matches!(local, TransmitLocalState::Busy)
+                && TransmitType::from(*ty) == reader_ty
+                && caller_instance.as_u32() == reader_instance
+                && *flat_abi == transmit_flat_abi(types, *ty)
+                && instance.id() == self.id()
+                && *handle == reader_handle
+                && !read_cancelled,
+            "the read of handle {reader_handle} is not at rest"
+        );
+        let caller = match read_origin {
+            Some(Origin::Read(caller)) => caller,
+            _ => None,
+        };
+        let Some(task) = task_position(tasks, caller, *caller_thread) else {
+            bail!("handle {reader_handle} is read by a task that has exited");
+        };
+        Ok(Some(StreamReadImage {
+            task,
+            options: options.as_u32(),
+            address: u32::try_from(*address)?,
+            count: count.as_u32(),
+        }))
+    }
+
+    /// Whether the guest created a stream or future of `origin` in this
+    /// instance with the type `ty`.
+    fn created(&self, origin: &TransmitOrigin, ty: TransmitType) -> bool {
+        let (id, origin_ty) = match *origin {
+            TransmitOrigin::Host { typecheck: _ } => return false,
+            TransmitOrigin::GuestFuture(id, ty) => (id, TransmitIndex::Future(ty)),
+            TransmitOrigin::GuestStream(id, ty) => (id, TransmitIndex::Stream(ty)),
+        };
+        id == self.id().instance() && ty == origin_ty.into()
     }
 
     /// Checks that `image` is consistent and fits this instance.
@@ -1101,6 +1720,56 @@ impl Instance {
                 "the image has canonical options that do not fit"
             );
             Ok(options)
+        };
+
+        let check_type = |ty: TransmitType, instance: u32| {
+            let owner = match ty {
+                TransmitType::Stream(ty) if to_usize(ty) < env.num_stream_tables => {
+                    types[TypeStreamTableIndex::from_u32(ty)].instance
+                }
+                TransmitType::Future(ty) if to_usize(ty) < env.num_future_tables => {
+                    types[TypeFutureTableIndex::from_u32(ty)].instance
+                }
+                _ => bail!("the image has an unknown {ty:?}"),
+            };
+            ensure!(
+                owner.as_u32() == instance,
+                "{ty:?} of the image belongs to another instance"
+            );
+            Ok(())
+        };
+        // The type and the instance are checked already.
+        let check_transfer = |store: &StoreOpaque,
+                              ty: TransmitType,
+                              instance: u32,
+                              options_index: u32,
+                              address: u32,
+                              count: u32,
+                              needs_lower: bool| {
+            let options = canonical_options(options_index, instance)?;
+            let CanonicalOptionsDataModel::LinearMemory(memory) = options.data_model else {
+                bail!("a read or write of the image does not use linear memory");
+            };
+            let ty_index = ty.index();
+            ensure!(
+                !needs_lower
+                    || memory.realloc.is_some()
+                    || !ty_index
+                        .payload(types)
+                        .is_some_and(|payload| needs_realloc(types, payload)),
+                "a read of the image has canonical options that do not fit"
+            );
+            ensure!(
+                !ty.is_future() || count == 1,
+                "the image transfers {count} items of a future"
+            );
+            self.check_bounds(
+                store,
+                OptionsIndex::from_u32(options_index),
+                ty_index,
+                to_usize(address),
+                ItemCount::new(count)?.as_usize(),
+            )
         };
 
         let mut taken = BTreeSet::new();
@@ -1137,7 +1806,8 @@ impl Instance {
                 + image.sets.len()
                 + image.calls.len()
                 + lends
-                + image.streams.len() * 2;
+                + image.streams.len() * 2
+                + image.host_ends.len();
             counter.check_replace_live(0, new)?;
             counter.limit()
         };
@@ -1223,36 +1893,96 @@ impl Instance {
             }
         }
 
+        let check_read = |store: &StoreOpaque, ty, instance, read: &StreamReadImage| {
+            ensure!(
+                image_task(&image.tasks, read.task)?.instance == instance,
+                "a task of the image reads a handle of another instance"
+            );
+            check_transfer(
+                store,
+                ty,
+                instance,
+                read.options,
+                read.address,
+                read.count,
+                true,
+            )
+        };
         for stream in &image.streams {
             take(store, stream.instance, stream.write.handle)?;
             take(store, stream.instance, stream.read.handle)?;
             check_set(stream.instance, stream.write.set)?;
             check_set(stream.instance, stream.read.set)?;
-            ensure!(
-                to_usize(stream.ty) < env.num_stream_tables,
-                "the image has unknown stream type {}",
-                stream.ty
-            );
-            let ty = TypeStreamTableIndex::from_u32(stream.ty);
-            ensure!(
-                types[ty].instance.as_u32() == stream.instance,
-                "stream type {} of the image belongs to another instance",
-                stream.ty
-            );
+            check_type(stream.ty, stream.instance)?;
             if let Some(read) = &stream.pending_read {
-                ensure!(
-                    image_task(&image.tasks, read.task)?.instance == stream.instance,
-                    "a task of the image reads a stream of another instance"
-                );
-                canonical_options(read.options, stream.instance)?;
-                self.check_bounds(
-                    store,
-                    OptionsIndex::from_u32(read.options),
-                    TransmitIndex::Stream(ty),
-                    to_usize(read.address),
-                    ItemCount::new(read.count)?.as_usize(),
-                )?;
+                check_read(store, stream.ty, stream.instance, read)?;
             }
+        }
+        for end in &image.host_ends {
+            take(store, end.instance, end.end.handle)?;
+            check_set(end.instance, end.end.set)?;
+            check_type(end.ty, end.instance)?;
+            match &end.state {
+                HostEndState::Readable {
+                    pending: Some(read),
+                } => check_read(store, end.ty, end.instance, read)?,
+                HostEndState::Writable {
+                    pending: Some(write),
+                } => check_transfer(
+                    store,
+                    end.ty,
+                    end.instance,
+                    write.options,
+                    write.address,
+                    write.count,
+                    false,
+                )?,
+                HostEndState::Readable { pending: None }
+                | HostEndState::Writable { pending: None }
+                | HostEndState::ReadableDone
+                | HostEndState::WritableDone => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that `host_ends` has the host's part of each end of `image`,
+    /// which [`Instance::check_image`] accepted.
+    fn check_host_ends(
+        &self,
+        store: &StoreOpaque,
+        image: &SuspendedImage,
+        host_ends: &[HostEnd],
+    ) -> Result<()> {
+        ensure!(
+            host_ends
+                .iter()
+                .map(|end| &end.image)
+                .eq(image.host_ends.iter().filter(|end| !end.state.is_done())),
+            "the host ends are not those of the image in their order"
+        );
+        let types = InstanceType::new(self.id().get(store));
+        for HostEnd {
+            image,
+            store: end_store,
+            is_future,
+            typecheck,
+            attach,
+        } in host_ends
+        {
+            let handle = image.end.handle;
+            ensure!(
+                *end_store == store.id(),
+                "a host end was made for another store"
+            );
+            let is_readable = matches!(image.state, HostEndState::Readable { .. });
+            let produces = matches!(attach, AttachHostEnd::Produce(_));
+            ensure!(
+                *is_future == image.ty.is_future() && produces == is_readable,
+                "the host end for handle {handle} is of another kind"
+            );
+            typecheck(image.ty.index().payload(types.types), &types)
+                .with_context(|| format!("wrong payload type for the host end of {handle}"))?;
         }
         Ok(())
     }
@@ -1302,68 +2032,202 @@ impl Instance {
         state.handle_table().insert_async(counter, handle, slot)
     }
 
-    /// Creates the stream of `image` and returns its readable end. The end is
-    /// busy if it has a pending read, which starts when the tasks continue.
+    /// Gives the end `id` of a stream or future of type `ty` the guest handle
+    /// of `end`.
+    fn insert_end(
+        &self,
+        store: &mut StoreOpaque,
+        instance: u32,
+        ty: TransmitType,
+        end: &StreamEndImage,
+        id: TableId<TransmitHandle>,
+        state: TransmitLocalState,
+    ) -> Result<()> {
+        store.concurrent_state_mut()?.get_mut(id)?.common.handle = Some(end.handle);
+        let rep = id.rep();
+        let slot = match ty.index() {
+            TransmitIndex::Stream(ty) => AsyncSlot::Stream { ty, rep, state },
+            TransmitIndex::Future(ty) => AsyncSlot::Future { ty, rep, state },
+        };
+        self.insert_async(store, (instance, end.handle), slot)?;
+        if let Some(set) = end.set {
+            let instance = RuntimeComponentInstanceIndex::from_u32(instance);
+            self.waitable_join(store, instance, end.handle, set)?;
+        }
+        Ok(())
+    }
+
+    /// Creates the stream or future of `image` and returns its readable end.
+    /// The end is busy if it has a pending read, which starts when the tasks
+    /// continue.
     fn restore_stream(
         &self,
         store: &mut StoreOpaque,
         image: &StreamImage,
     ) -> Result<TableId<TransmitHandle>> {
-        let ty = TypeStreamTableIndex::from_u32(image.ty);
-        let instance = RuntimeComponentInstanceIndex::from_u32(image.instance);
-        let state = store.concurrent_state_mut()?;
-        let (write, read) =
-            state.new_transmit(TransmitOrigin::GuestStream(self.id().instance(), ty))?;
-        state.get_mut(write)?.common.handle = Some(image.write.handle);
-        state.get_mut(read)?.common.handle = Some(image.read.handle);
-        let read_state = if image.pending_read.is_some() {
+        let (write, read) = self.new_guest_transmit(store, image.ty)?;
+        self.insert_end(
+            store,
+            image.instance,
+            image.ty,
+            &image.write,
+            write,
+            TransmitLocalState::Write { done: false },
+        )?;
+        let state = if image.pending_read.is_some() {
             TransmitLocalState::Busy
         } else {
             TransmitLocalState::Read { done: false }
         };
-        for (end, rep, state) in [
-            (
-                &image.write,
-                write.rep(),
-                TransmitLocalState::Write { done: false },
-            ),
-            (&image.read, read.rep(), read_state),
-        ] {
-            let place = (image.instance, end.handle);
-            self.insert_async(store, place, AsyncSlot::Stream { ty, rep, state })?;
-            if let Some(set) = end.set {
-                self.waitable_join(store, instance, end.handle, set)?;
-            }
-        }
+        self.insert_end(store, image.instance, image.ty, &image.read, read, state)?;
         Ok(read)
     }
 
-    /// Starts the pending read of `image` on its readable end `read` again, as
-    /// `thread`.
+    /// Creates a stream or future as the guest would, and returns the writable
+    /// and the readable end.
+    fn new_guest_transmit(
+        &self,
+        store: &mut StoreOpaque,
+        ty: TransmitType,
+    ) -> Result<(TableId<TransmitHandle>, TableId<TransmitHandle>)> {
+        store
+            .concurrent_state_mut()?
+            .new_transmit(TransmitOrigin::guest(self.id().instance(), ty.index()))
+    }
+
+    /// Creates the end of `image`, which is done, and returns it.
+    fn restore_done_end(
+        &self,
+        store: &mut StoreOpaque,
+        image: &HostEndImage,
+    ) -> Result<TableId<TransmitHandle>> {
+        let (write, read) = self.new_guest_transmit(store, image.ty)?;
+        let state = store.concurrent_state_mut()?;
+        let id = state.get_mut(read)?.state;
+        let transmit = state.get_mut(id)?;
+        transmit.done = true;
+        let (end, local) = if matches!(image.state, HostEndState::ReadableDone) {
+            transmit.write = WriteState::Dropped;
+            (read, TransmitLocalState::Read { done: true })
+        } else {
+            transmit.read = ReadState::Dropped;
+            (write, TransmitLocalState::Write { done: true })
+        };
+        self.insert_end(store, image.instance, image.ty, &image.end, end, local)?;
+        Ok(end)
+    }
+
+    /// Makes the host's part of `image` and returns the guest's end. The end is
+    /// busy if it has a waiting read or write, which starts when the tasks
+    /// continue.
+    fn restore_host_end(
+        &self,
+        store: &mut dyn VMStore,
+        image: &HostEndImage,
+        attach: AttachHostEnd,
+    ) -> Result<TableId<TransmitHandle>> {
+        let (end, at_rest) = match attach {
+            AttachHostEnd::Produce(create) => {
+                let read = create.into_inner()(store)?;
+                let state = store.concurrent_state_mut()?;
+                let TransmitHandle { common, state: id } = state.get_mut(read)?;
+                let (id, is_free) = (*id, common.handle.is_none() && common.set.is_none());
+                let transmit = state.get_mut(id)?;
+                ensure!(
+                    is_free
+                        && matches!(transmit.write, WriteState::HostReady { .. })
+                        && matches!(transmit.read, ReadState::Open),
+                    "the reader for handle {} is not a new one of the host",
+                    image.end.handle
+                );
+                (read, TransmitLocalState::Read { done: false })
+            }
+            AttachHostEnd::Consume(accept) => {
+                let (write, read) = self.new_guest_transmit(store, image.ty)?;
+                accept.into_inner()(store, read)?;
+                (write, TransmitLocalState::Write { done: false })
+            }
+        };
+        let local = match image.state {
+            HostEndState::Readable { pending: Some(_) }
+            | HostEndState::Writable { pending: Some(_) } => TransmitLocalState::Busy,
+            _ => at_rest,
+        };
+        self.insert_end(store, image.instance, image.ty, &image.end, end, local)?;
+        Ok(end)
+    }
+
+    /// Starts the guest read `pending` on the readable end `read` again, as
+    /// `thread`, and returns the stream or future.
     fn restore_read(
         &self,
         store: &mut StoreOpaque,
         read: TableId<TransmitHandle>,
-        image: &StreamImage,
+        (instance, handle): GuestHandle,
+        ty: TransmitType,
         pending: &StreamReadImage,
         thread: QualifiedThreadId,
-    ) -> Result<()> {
-        let ty = TypeStreamTableIndex::from_u32(image.ty);
-        let flat_abi = stream_flat_abi(self.id().get(store).component().types(), ty);
+    ) -> Result<TableId<TransmitState>> {
+        let ty = ty.index();
+        let flat_abi = transmit_flat_abi(self.id().get(store).component().types(), ty);
         note_read(store, read, thread)?;
         let state = store.concurrent_state_mut()?;
         let id = state.get_mut(read)?.state;
         state.get_mut(id)?.read = ReadState::GuestReady {
-            ty: TransmitIndex::Stream(ty),
-            caller_instance: RuntimeComponentInstanceIndex::from_u32(image.instance),
+            ty,
+            caller_instance: RuntimeComponentInstanceIndex::from_u32(instance),
             caller_thread: thread,
             flat_abi,
             instance: *self,
             options: OptionsIndex::from_u32(pending.options),
             address: to_usize(pending.address),
             count: ItemCount::new(pending.count)?,
-            handle: image.read.handle,
+            handle,
         };
+        Ok(id)
+    }
+
+    /// Starts the guest write `pending` on the writable end `write` of `image`
+    /// again. Its result always arrives as an event.
+    fn restore_write(
+        &self,
+        store: &mut dyn VMStore,
+        write: TableId<TransmitHandle>,
+        image: &HostEndImage,
+        pending: &StreamWriteImage,
+    ) -> Result<()> {
+        let ty = image.ty.index();
+        let flat_abi = transmit_flat_abi(self.id().get(store).component().types(), ty);
+        let state = store.concurrent_state_mut()?;
+        let id = state.get_mut(write)?.state;
+        let interceptor = state.get_mut(id)?.write_interceptor.clone();
+        if let Some(interceptor) = &interceptor {
+            interceptor.take()?.write_started(store)?;
+        }
+        let state = store.concurrent_state_mut()?;
+        let transmit = state.get_mut(id)?;
+        let is_dropped = matches!(transmit.read, ReadState::Dropped);
+        if is_dropped {
+            // The embedder has closed the reader. The guest gets to know now.
+            state.take_event(write.rep())?;
+            let code = ReturnCode::Dropped(ItemCount::ZERO);
+            return state.send_write_result(ty, id, image.end.handle, code);
+        }
+        transmit.write = WriteState::GuestReady {
+            instance: *self,
+            caller: RuntimeComponentInstanceIndex::from_u32(image.instance),
+            ty,
+            flat_abi,
+            options: OptionsIndex::from_u32(pending.options),
+            address: to_usize(pending.address),
+            count: ItemCount::new(pending.count)?,
+            handle: image.end.handle,
+        };
+        if let ReadState::HostReady { consume, .. } = &transmit.read {
+            let future = consume();
+            transmit.done = image.ty.is_future() && interceptor.is_none();
+            store.pipe_from_guest(ty.kind(), id, future);
+        }
         Ok(())
     }
 
@@ -1490,21 +2354,18 @@ pub(crate) fn stage_export_call(
 impl RestoredTasks {
     /// Makes the thread of each export call the thread of its captured task,
     /// and then starts the host calls.
-    fn continue_tasks(self, store: &mut dyn VMStore) -> Result<()> {
+    fn continue_tasks(mut self, store: &mut dyn VMStore) -> Result<()> {
         let RestoredTasks {
             owner,
             tasks,
             contexts,
-            calls,
-            reads,
+            calls: _,
+            reads: _,
+            host_ends: _,
             threads,
-        } = self;
-        let thread_of = |task: u32| match threads.get(to_usize(task)) {
-            Some(thread) => Ok(*thread),
-            None => bail_bug!("restored task {task} has no thread"),
-        };
-
-        for ((image, context), thread) in tasks.iter().zip(contexts).zip(&threads) {
+        } = &mut self;
+        let owner = *owner;
+        for ((image, context), thread) in tasks.iter().zip(mem::take(contexts)).zip(&*threads) {
             let index = RuntimeComponentInstanceIndex::from_u32(image.instance);
             let (state, counter) =
                 store.instance_state_and_handle_counter(owner.runtime_instance(index));
@@ -1525,21 +2386,18 @@ impl RestoredTasks {
             let wait = callback_code::WAIT | (image.set << 4);
             owner.handle_callback_code(store, *thread, index, wait)?;
         }
-        for (end, stream) in &reads {
-            if let Some(pending) = &stream.pending_read {
-                owner.restore_read(store, *end, stream, pending, thread_of(pending.task)?)?;
-            }
-        }
+        self.start_transfers(store)?;
 
-        for ReissuedCall { call, start, .. } in calls {
-            let index =
-                RuntimeComponentInstanceIndex::from_u32(image_task(&tasks, call.task)?.instance);
+        for ReissuedCall { call, start, .. } in mem::take(&mut self.calls) {
+            let index = RuntimeComponentInstanceIndex::from_u32(
+                image_task(&self.tasks, call.task)?.instance,
+            );
             let (state, counter) =
                 store.instance_state_and_handle_counter(owner.runtime_instance(index));
             state
                 .handle_table()
                 .release_reserved_task(counter, call.handle)?;
-            store.set_thread(thread_of(call.task)?)?;
+            store.set_thread(self.thread_of(call.task)?)?;
             let handle = start.into_inner()(store, owner)? >> 4;
             store.set_thread(CurrentThread::None)?;
             if handle != call.handle {
@@ -1555,6 +2413,72 @@ impl RestoredTasks {
         store.concurrent_state_mut()?.suspended.continuing = None;
         Ok(())
     }
+
+    fn thread_of(&self, task: u32) -> Result<QualifiedThreadId> {
+        match self.threads.get(to_usize(task)) {
+            Some(thread) => Ok(*thread),
+            None => bail_bug!("restored task {task} has no thread"),
+        }
+    }
+
+    /// Starts the waiting reads and writes of the streams and futures.
+    fn start_transfers(&self, store: &mut dyn VMStore) -> Result<()> {
+        let restore_read = |store: &mut dyn VMStore, end, place, ty, pending: &StreamReadImage| {
+            let thread = self.thread_of(pending.task)?;
+            self.owner
+                .restore_read(store, end, place, ty, pending, thread)
+        };
+        for (end, stream) in &self.reads {
+            if let Some(pending) = &stream.pending_read {
+                let place = (stream.instance, stream.read.handle);
+                restore_read(store, *end, place, stream.ty, pending)?;
+            }
+        }
+        for (end, image) in &self.host_ends {
+            match &image.state {
+                HostEndState::Readable {
+                    pending: Some(pending),
+                } => {
+                    let place = (image.instance, image.end.handle);
+                    let id = restore_read(store, *end, place, image.ty, pending)?;
+                    let transmit = store.concurrent_state_mut()?.get_mut(id)?;
+                    let WriteState::HostReady { produce, .. } = &transmit.write else {
+                        bail!("the reader for handle {} was closed", place.1);
+                    };
+                    // This is the read of a guest whose producer was not ready
+                    // at once, so its result always arrives as an event.
+                    let future = produce();
+                    store.pipe_to_guest(image.ty.index().kind(), id, future);
+                }
+                HostEndState::Writable {
+                    pending: Some(pending),
+                } => self.owner.restore_write(store, *end, image, pending)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A guest's end of a stream or future, as its handle table has it.
+struct GuestEnd<'a> {
+    place: GuestHandle,
+    ty: TransmitType,
+    local: &'a TransmitLocalState,
+}
+
+/// The ends of streams and futures that the guest holds.
+type GuestEnds<'a> = BTreeMap<TableId<TransmitHandle>, GuestEnd<'a>>;
+
+/// The host's parts of streams and futures that a capture found.
+#[derive(Default)]
+struct CapturedHostEnds {
+    /// See [`SuspendedLocals::host_ends`].
+    ends: Vec<Option<u64>>,
+    /// See [`SuspendedLocals::host_pairs`].
+    pairs: Vec<u64>,
+    /// The number of their futures in the store.
+    transfers: usize,
 }
 
 impl ConcurrentState {
@@ -1565,6 +2489,72 @@ impl ConcurrentState {
             Some(Origin::Export { seq, .. }) => Some(seq),
             _ => None,
         })
+    }
+
+    /// Returns the embedder's identifier of `end`, which the host holds or
+    /// which is gone.
+    fn host_end_id(&mut self, end: TableId<TransmitHandle>) -> Result<Option<u64>> {
+        let WaitableCommon {
+            event,
+            set,
+            // A guest that dropped the end leaves this set.
+            handle: _,
+            origin,
+        } = &self.get_mut(end)?.common;
+        ensure!(
+            event.is_none() && set.is_none(),
+            "the host's end of a stream or future is not at rest"
+        );
+        Ok(match origin {
+            Some(Origin::HostEnd(id)) => Some(*id),
+            _ => None,
+        })
+    }
+
+    /// Finds the streams and futures of which the guest has none of `ends`.
+    fn capture_host_pairs(
+        &mut self,
+        ends: &GuestEnds<'_>,
+        host: &mut CapturedHostEnds,
+    ) -> Result<()> {
+        let mut pairs = Vec::new();
+        for (_, entry) in self.table.get_mut().iter_mut() {
+            let Some(transmit) = entry.downcast_mut::<TransmitState>() else {
+                continue;
+            };
+            if ends.contains_key(&transmit.write_handle) || ends.contains_key(&transmit.read_handle)
+            {
+                continue;
+            }
+            // The embedder carries all of this, so only the number of futures
+            // matters here.
+            let transfers = match (&transmit.write, &transmit.read) {
+                (WriteState::HostReady { .. }, ReadState::HostToHost { .. }) => Some(1),
+                // The reader is with the host, or a consumer has not taken all
+                // of an item yet.
+                (WriteState::HostReady { try_into, .. }, ReadState::Open) => {
+                    Some(usize::from(buffered_items(try_into).is_none()))
+                }
+                // The guest has dropped its writable end.
+                (WriteState::Dropped, ReadState::Open) => Some(0),
+                _ => None,
+            };
+            pairs.push((transmit.read_handle, transmit.host_end(), transfers));
+        }
+        for (read, end, transfers) in pairs {
+            // A handle means that another instance reads.
+            let (None, Some(transfers)) = (self.get_mut(read)?.common.handle, transfers) else {
+                bail!("a stream or future of another instance is in use");
+            };
+            // The dropped writer leaves an event for the reader.
+            let Some(Origin::HostEnd(id)) = self.get_mut(end)?.common.origin else {
+                bail!("the host holds a stream or future that has no identifier");
+            };
+            host.pairs.push(id);
+            host.transfers += transfers;
+        }
+        host.pairs.sort();
+        Ok(())
     }
 
     /// Returns the thread that waits on `set`, which has the guest handle
@@ -1749,17 +2739,18 @@ fn captured_set(
     .transpose()
 }
 
-/// The layout that compiled code passes to a read or write of stream type
-/// `ty`.
-fn stream_flat_abi(types: &ComponentTypes, ty: TypeStreamTableIndex) -> Option<FlatAbi> {
-    let payload = types[types[ty].ty].payload.as_ref();
-    allow_intra_component_read_write(payload).then(|| {
-        let abi = payload.map_or(&CanonicalAbiInfo::ZERO, |ty| types.canonical_abi(ty));
-        FlatAbi {
-            size: abi.size32,
-            align: abi.align32,
-        }
-    })
+/// The layout that compiled code passes to a read or write of type `ty`.
+fn transmit_flat_abi(types: &ComponentTypes, ty: TransmitIndex) -> Option<FlatAbi> {
+    let payload = ty.payload(types);
+    (matches!(ty, TransmitIndex::Stream(_)) && allow_intra_component_read_write(payload)).then(
+        || {
+            let abi = payload.map_or(&CanonicalAbiInfo::ZERO, |ty| types.canonical_abi(ty));
+            FlatAbi {
+                size: abi.size32,
+                align: abi.align32,
+            }
+        },
+    )
 }
 
 /// Whether lowering a value of type `ty` into linear memory needs `realloc`.

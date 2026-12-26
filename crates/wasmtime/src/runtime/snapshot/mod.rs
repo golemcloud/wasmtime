@@ -18,7 +18,8 @@
 //!   depend on the store, and back.
 //! * [`component::Instance::capture_suspended`] and
 //!   [`component::Instance::restore_suspended`] carry the guest tasks that wait
-//!   in their async callbacks, so that an instance need not be idle.
+//!   in their async callbacks, and the guest's ends of futures and streams, so
+//!   that an instance need not be idle.
 //! * [`MemoryImage`] and [`Memory::snapshot_map_image`] restore a memory by
 //!   mapping an image copy-on-write, as instantiation maps a module's data.
 //! * [`DataImage`] and [`Memory::snapshot_data_image`] give the module's data
@@ -324,8 +325,9 @@ impl DataImage {
 
 #[cfg(feature = "component-model-async")]
 pub use crate::component::concurrent::snapshot::suspended::{
-    CallImage, LendImage, ReissuedCall, StreamEndImage, StreamImage, StreamReadImage,
-    SuspendedImage, SuspendedLocals, TaskImage, WaitableSetImage,
+    CallImage, HostEnd, HostEndImage, HostEndState, LendImage, ReissuedCall, StreamEndImage,
+    StreamImage, StreamReadImage, StreamWriteImage, SuspendedImage, SuspendedLocals, TaskImage,
+    TransmitType, WaitableSetImage,
 };
 pub use crate::component::snapshot::{
     HandleInfo, HandleSlot, HandleTablesImage, InstanceHandlesImage,

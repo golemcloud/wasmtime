@@ -183,6 +183,20 @@ pub enum AsyncSlot {
         rep: u32,
         state: TransmitLocalState,
     },
+    Future {
+        ty: TypeFutureTableIndex,
+        rep: u32,
+        state: TransmitLocalState,
+    },
+}
+
+#[cfg(feature = "component-model-async")]
+fn local_state(state: &TransmitLocalState) -> TransmitLocalState {
+    match *state {
+        TransmitLocalState::Write { done } => TransmitLocalState::Write { done },
+        TransmitLocalState::Read { done } => TransmitLocalState::Read { done },
+        TransmitLocalState::Busy => TransmitLocalState::Busy,
+    }
 }
 
 /// The representation in a slot that is reserved for a host task or a thread
@@ -207,10 +221,10 @@ pub struct SuspendedTable {
 #[cfg(feature = "component-model-async")]
 impl HandleTable {
     /// Like [`HandleTable::export`] for a table that also holds host
-    /// subtasks, waitable sets, stream ends and lent `own` handles. It returns
-    /// the async ones by guest handle, and exports their slots as free slots at
-    /// the start of the free list. [`HandleTable::insert_async`] puts them
-    /// back, after which the free list has its original order.
+    /// subtasks, waitable sets, stream and future ends, and lent `own` handles.
+    /// It returns the async ones by guest handle, and exports their slots as
+    /// free slots at the start of the free list. [`HandleTable::insert_async`]
+    /// puts them back, after which the free list has its original order.
     pub fn export_suspended(&self) -> Result<SuspendedTable> {
         let mut next = self.next;
         let mut slots = TryVec::new();
@@ -223,15 +237,12 @@ impl HandleTable {
                 Slot::Stream { ty, rep, state } => AsyncSlot::Stream {
                     ty: *ty,
                     rep: *rep,
-                    state: match state {
-                        TransmitLocalState::Write { done } => {
-                            TransmitLocalState::Write { done: *done }
-                        }
-                        TransmitLocalState::Read { done } => {
-                            TransmitLocalState::Read { done: *done }
-                        }
-                        TransmitLocalState::Busy => TransmitLocalState::Busy,
-                    },
+                    state: local_state(state),
+                },
+                Slot::Future { ty, rep, state } => AsyncSlot::Future {
+                    ty: *ty,
+                    rep: *rep,
+                    state: local_state(state),
                 },
                 Slot::ResourceOwn {
                     resource: TypedResource::Component { ty, rep },
@@ -298,6 +309,7 @@ impl HandleTable {
                 AsyncSlot::HostTask { rep } => Slot::HostTask { rep },
                 AsyncSlot::WaitableSet { rep } => Slot::WaitableSet { rep },
                 AsyncSlot::Stream { ty, rep, state } => Slot::Stream { ty, rep, state },
+                AsyncSlot::Future { ty, rep, state } => Slot::Future { ty, rep, state },
             },
         )
     }

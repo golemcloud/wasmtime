@@ -1362,19 +1362,24 @@ fn the_data_image_stays_the_module_baseline_after_a_moving_growth_and_a_remap() 
 #[cfg(feature = "component-model-async")]
 mod suspended {
     use super::{Mode, capture};
+    use std::collections::HashMap;
     use std::future::ready;
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
-    use tokio::sync::oneshot;
+    use std::task::{Context, Poll};
+    use tokio::sync::{mpsc, oneshot};
     use wasmtime::component::{
-        Accessor, Component, FutureReader, Instance, Linker, Resource, ResourceType,
-        RuntimeActivityKind, RuntimeObservation, StreamReader, TaskGroupId, TypedFunc,
-        TypedFuncCallConcurrent,
+        Accessor, Component, Destination, FutureConsumer, FutureReader, GuestWriteInterceptor,
+        Instance, Linker, LinkerInstance, Resource, ResourceType, RuntimeActivityKind,
+        RuntimeObservation, Source as SourceOf, StreamConsumer, StreamProducer, StreamReader,
+        StreamResult, TaskGroupId, TypedFunc, TypedFuncCallConcurrent, VecBuffer,
     };
     use wasmtime::snapshot::{
-        CallImage, HandleSlot, HandleTablesImage, LendImage, ReissuedCall, StreamReadImage,
-        SuspendedImage, SuspendedLocals, WaitableSetImage,
+        CallImage, HandleSlot, HandleTablesImage, HostEnd, HostEndState, LendImage, ReissuedCall,
+        StreamReadImage, StreamWriteImage, SuspendedImage, SuspendedLocals, TransmitType,
+        WaitableSetImage,
     };
-    use wasmtime::{AsContextMut, Config, Engine, Result, Store, Trap, bail};
+    use wasmtime::{AsContextMut, Config, Engine, Result, Store, StoreContextMut, Trap, bail};
 
     /// Every export takes and returns the same types, so that nothing but the
     /// export itself tells two calls apart.
@@ -1725,11 +1730,13 @@ mod suspended {
     struct HostQ;
 
     /// The host calls of a store in the order the guest made them, and the
-    /// representations of the resources that it dropped.
+    /// representations of the resources that it dropped, and the host's parts of
+    /// its streams and futures.
     #[derive(Clone, Default)]
     struct Host(
         Arc<Mutex<Vec<(u32, Option<oneshot::Sender<u32>>)>>>,
         Arc<Mutex<Vec<u32>>>,
+        Ends,
     );
 
     impl Host {
@@ -1757,6 +1764,7 @@ mod suspended {
     fn linker(engine: &Engine, host: &Host) -> Result<Linker<()>> {
         let mut linker = Linker::new(engine);
         let mut root = linker.root();
+        host.2.link(&mut root)?;
         let calls = host.clone();
         root.func_wrap_concurrent("call", move |_: &Accessor<()>, (id,): (u32,)| {
             Box::pin(calls.clone().call(id))
@@ -1789,6 +1797,12 @@ mod suspended {
         root.func_wrap_concurrent("both", move |_: &Accessor<()>, (r, _): Two| {
             Box::pin(calls.clone().call(r.rep()))
         })?;
+        root.func_wrap("text-of", |mut store, (): ()| {
+            let text = async { std::future::pending::<Result<String>>().await };
+            let mut reader = FutureReader::new(&mut store, text)?;
+            reader.set_host_end_id(&mut store, 1)?;
+            Ok((reader,))
+        })?;
         root.func_wrap("mark", |mut store, (context,): (u32,)| {
             if context != 0 {
                 store.set_guest_task_context(Arc::new(context))?;
@@ -1807,6 +1821,7 @@ mod suspended {
         let mut config = Config::new();
         config.wasm_component_model_async(true);
         config.wasm_component_model_async_stackful(true);
+        config.wasm_component_model_more_async_builtins(true);
         Engine::new(&config)
     }
 
@@ -1915,9 +1930,19 @@ mod suspended {
         }
 
         fn restore_tasks(&mut self, image: &Image, calls: Vec<ReissuedCall>) -> Result<()> {
+            let ends = self.host.2.clone().restore(&mut self.store, image);
+            self.restore_with(image, calls, ends)
+        }
+
+        fn restore_with(
+            &mut self,
+            image: &Image,
+            calls: Vec<ReissuedCall>,
+            ends: Vec<HostEnd>,
+        ) -> Result<()> {
             let contexts = image.locals.contexts.clone();
             self.instance
-                .restore_suspended(&mut self.store, &image.tasks, contexts, calls)
+                .restore_suspended(&mut self.store, &image.tasks, contexts, calls, ends)
         }
 
         /// Restores `image`, with new pending host calls for its calls. `ids`
@@ -2900,7 +2925,7 @@ mod suspended {
             ("early", "has returned its result"),
             ("block", "do_not_enter"),
             ("stream", "is in the host"),
-            ("future", "future end"),
+            ("future", "is in the host"),
         ] {
             let mut agent = Agent::new(&component).await?;
             let call = agent.start(export, 50, 0)?;
@@ -3646,7 +3671,7 @@ mod suspended {
         let contexts = vec![None; image.tasks.len()];
         agent
             .instance
-            .restore_suspended(&mut agent.store, image, contexts, calls)
+            .restore_suspended(&mut agent.store, image, contexts, calls, vec![])
     }
 
     #[tokio::test]
@@ -3694,7 +3719,9 @@ mod suspended {
             add("export", &|i| i.tasks[0].export = wrong);
             add("type of a call", &|i| i.calls[0].ty = wrong);
             add("options of a call", &|i| i.calls[0].options = wrong);
-            add("type of a stream", &|i| i.streams[0].ty = wrong);
+            add("type of a stream", &|i| {
+                i.streams[0].ty = TransmitType::Stream(wrong)
+            });
             add("options of a read", &|i| read(i).options = wrong);
         }
         for wrong in [65534, 65536, u32::MAX - 3, u32::MAX] {
@@ -3775,6 +3802,1373 @@ mod suspended {
         }
         // A target that is not idle is refused too.
         assert!(restore_tasks(&mut agent, &image.tasks).is_err());
+        Ok(())
+    }
+
+    /// What the host did with its parts of futures and streams.
+    #[derive(Default)]
+    struct EndsState {
+        sources: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
+        values: HashMap<u32, oneshot::Sender<u32>>,
+        gates: HashMap<u32, oneshot::Sender<()>>,
+        /// What the guest wrote, by the number of the consumer.
+        written: Vec<(u32, u32)>,
+        /// Each other thing that happened, in order.
+        log: Vec<String>,
+        /// Readers that the host has not piped.
+        kept: Vec<FutureReader<u32>>,
+    }
+
+    /// The host's parts of futures and streams. The guest numbers them, and the
+    /// host uses these numbers as the identifiers. It gives none to those from
+    /// 100. From 50 it intercepts the writes of the guest.
+    #[derive(Clone, Default)]
+    struct Ends(Arc<Mutex<EndsState>>);
+
+    /// Gives each message of its channel as one buffer. Number 9 does not let a
+    /// read be cancelled.
+    struct Source {
+        id: u32,
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        ends: Ends,
+        polled: bool,
+    }
+
+    impl StreamProducer<()> for Source {
+        type Item = u8;
+        type Buffer = VecBuffer<u8>;
+
+        fn poll_produce<'a>(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _: StoreContextMut<'a, ()>,
+            mut destination: Destination<'a, u8, VecBuffer<u8>>,
+            finish: bool,
+        ) -> Poll<Result<StreamResult>> {
+            if !std::mem::replace(&mut self.polled, true) {
+                self.ends.log(format!("poll {}", self.id));
+            }
+            Poll::Ready(Ok(match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(items)) => {
+                    destination.set_buffer(items.into());
+                    StreamResult::Completed
+                }
+                Poll::Ready(None) => StreamResult::Dropped,
+                Poll::Pending if finish && self.id != 9 => StreamResult::Cancelled,
+                Poll::Pending => return Poll::Pending,
+            }))
+        }
+    }
+
+    /// Takes what the guest writes once its gate is open. Number 8 takes the
+    /// first item before that.
+    struct Sink {
+        id: u32,
+        gate: Option<oneshot::Receiver<()>>,
+        ends: Ends,
+    }
+
+    impl Sink {
+        fn poll<T: wasmtime::component::Lift + Copy + 'static>(
+            &mut self,
+            cx: &mut Context<'_>,
+            mut store: StoreContextMut<'_, ()>,
+            mut source: SourceOf<'_, T>,
+            finish: bool,
+            number: fn(T) -> u32,
+        ) -> Poll<Result<StreamResult>> {
+            let mut items = Vec::with_capacity(16);
+            if let Some(gate) = &mut self.gate {
+                if Pin::new(gate).poll(cx).is_pending() {
+                    if finish {
+                        return Poll::Ready(Ok(StreamResult::Cancelled));
+                    }
+                    if self.id == 8 {
+                        source.read_count(store.as_context_mut(), &mut items, 1)?;
+                    }
+                    return Poll::Pending;
+                }
+                self.gate = None;
+            }
+            source.read(store, &mut items)?;
+            let mut ends = self.ends.0.lock().unwrap();
+            ends.written
+                .extend(items.into_iter().map(|item| (self.id, number(item))));
+            Poll::Ready(Ok(StreamResult::Completed))
+        }
+    }
+
+    impl StreamConsumer<()> for Sink {
+        type Item = u8;
+
+        fn poll_consume(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            store: StoreContextMut<'_, ()>,
+            source: SourceOf<'_, u8>,
+            finish: bool,
+        ) -> Poll<Result<StreamResult>> {
+            self.poll(cx, store, source, finish, u32::from)
+        }
+    }
+
+    impl FutureConsumer<()> for Sink {
+        type Item = u32;
+
+        fn poll_consume(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            store: StoreContextMut<'_, ()>,
+            source: SourceOf<'_, u32>,
+            finish: bool,
+        ) -> Poll<Result<()>> {
+            self.poll(cx, store, source, finish, |item| item)
+                .map(|result| result.map(drop))
+        }
+    }
+
+    /// Logs the start of each write and lets the consumer take it.
+    struct LogWrites(u32, Ends);
+
+    impl<T: 'static> GuestWriteInterceptor<(), T> for LogWrites {
+        fn write_started(self: Pin<&mut Self>, _: StoreContextMut<'_, ()>) -> Result<()> {
+            self.1.log(format!("write {}", self.0));
+            Ok(())
+        }
+
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            store: StoreContextMut<'_, ()>,
+            source: SourceOf<'_, T>,
+            finish: bool,
+            native: &mut dyn FnMut(
+                &mut Context<'_>,
+                StoreContextMut<'_, ()>,
+                SourceOf<'_, T>,
+                bool,
+            ) -> Poll<Result<StreamResult>>,
+        ) -> Poll<Result<StreamResult>> {
+            native(cx, store, source, finish)
+        }
+    }
+
+    fn identifier(id: u32) -> Option<u64> {
+        (id < 100).then_some(id.into())
+    }
+
+    impl Ends {
+        fn log(&self, what: String) {
+            self.0.lock().unwrap().log.push(what);
+        }
+
+        fn take_log(&self) -> Vec<String> {
+            std::mem::take(&mut self.0.lock().unwrap().log)
+        }
+
+        fn written(&self) -> Vec<(u32, u32)> {
+            self.0.lock().unwrap().written.clone()
+        }
+
+        fn send(&self, id: u32, items: &[u8]) {
+            let ends = self.0.lock().unwrap();
+            ends.sources[&id].send(items.to_vec()).unwrap();
+        }
+
+        /// Ends stream `id`.
+        fn end(&self, id: u32) {
+            self.0.lock().unwrap().sources.remove(&id).unwrap();
+        }
+
+        fn resolve(&self, id: u32, value: u32) {
+            let tx = self.0.lock().unwrap().values.remove(&id).unwrap();
+            tx.send(value).unwrap();
+        }
+
+        fn open(&self, id: u32) {
+            let tx = self.0.lock().unwrap().gates.remove(&id).unwrap();
+            tx.send(()).unwrap();
+        }
+
+        fn source(&self, mut store: StoreContextMut<'_, ()>, id: u32) -> Result<StreamReader<u8>> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.0.lock().unwrap().sources.insert(id, tx);
+            let source = Source {
+                id,
+                rx,
+                ends: self.clone(),
+                polled: false,
+            };
+            let mut reader = StreamReader::new(&mut store, source)?;
+            if let Some(id) = identifier(id) {
+                reader.set_host_end_id(&mut store, id)?;
+            }
+            Ok(reader)
+        }
+
+        fn value(&self, mut store: StoreContextMut<'_, ()>, id: u32) -> Result<FutureReader<u32>> {
+            let (tx, rx) = oneshot::channel();
+            self.0.lock().unwrap().values.insert(id, tx);
+            let mut reader =
+                FutureReader::new(&mut store, async move { wasmtime::error::Ok(rx.await?) })?;
+            if let Some(id) = identifier(id) {
+                reader.set_host_end_id(&mut store, id)?;
+            }
+            let ends = self.clone();
+            reader.register_terminal_observer(&mut store, move |consumption| {
+                ends.log(format!("{consumption:?} {id}"));
+            })?;
+            Ok(reader)
+        }
+
+        fn gate(&self, id: u32) -> Sink {
+            let (tx, rx) = oneshot::channel();
+            self.0.lock().unwrap().gates.insert(id, tx);
+            Sink {
+                id,
+                gate: Some(rx),
+                ends: self.clone(),
+            }
+        }
+
+        fn sink(
+            &self,
+            mut store: StoreContextMut<'_, ()>,
+            id: u32,
+            mut reader: StreamReader<u8>,
+        ) -> Result<()> {
+            if let Some(id) = identifier(id) {
+                reader.set_host_end_id(&mut store, id)?;
+            }
+            if id >= 50 {
+                reader.intercept_guest_writes(&mut store, LogWrites(id, self.clone()))?;
+            }
+            reader.pipe(store, self.gate(id))
+        }
+
+        /// Numbers 30 to 39 keep the reader.
+        fn settle(
+            &self,
+            mut store: StoreContextMut<'_, ()>,
+            id: u32,
+            mut reader: FutureReader<u32>,
+        ) -> Result<()> {
+            if let Some(id) = identifier(id) {
+                reader.set_host_end_id(&mut store, id)?;
+            }
+            if id >= 50 {
+                reader.intercept_guest_writes(&mut store, LogWrites(id, self.clone()))?;
+            }
+            if (30..40).contains(&id) {
+                self.0.lock().unwrap().kept.push(reader);
+                return Ok(());
+            }
+            reader.pipe(store, self.gate(id))
+        }
+
+        /// Pipes the reader that the host kept.
+        fn pipe_kept(&self, store: &mut Store<()>, id: u32) -> Result<()> {
+            let reader = self.0.lock().unwrap().kept.pop().unwrap();
+            reader.pipe(store, self.gate(id))
+        }
+
+        fn link(&self, root: &mut LinkerInstance<'_, ()>) -> Result<()> {
+            let ends = self.clone();
+            root.func_wrap("source", move |store, (id,): (u32,)| {
+                Ok((ends.source(store, id)?,))
+            })?;
+            let ends = self.clone();
+            root.func_wrap("value", move |store, (id,): (u32,)| {
+                Ok((ends.value(store, id)?,))
+            })?;
+            let ends = self.clone();
+            root.func_wrap("sink", move |store, (id, s): (u32, StreamReader<u8>)| {
+                ends.sink(store, id, s)
+            })?;
+            let ends = self.clone();
+            root.func_wrap("settle", move |store, (id, f): (u32, FutureReader<u32>)| {
+                ends.settle(store, id, f)
+            })?;
+            let ends = self.clone();
+            root.func_wrap("pair", move |mut store, (id,): (u32,)| {
+                let reader = ends.value(store.as_context_mut(), id)?;
+                ends.settle(store, id, reader)
+            })?;
+            Ok(())
+        }
+
+        /// Makes the host's part of each end of `image` that is not done, as
+        /// the imports of the guest did.
+        fn restore(&self, store: &mut Store<()>, image: &Image) -> Vec<HostEnd> {
+            assert_eq!(image.tasks.host_ends.len(), image.locals.host_ends.len());
+            let mut out = Vec::new();
+            for (end, id) in image.tasks.host_ends.iter().zip(&image.locals.host_ends) {
+                if end.state.is_done() {
+                    continue;
+                }
+                let id = u32::try_from(id.unwrap()).unwrap();
+                let ends = self.clone();
+                out.push(match (end.ty, end.state) {
+                    (TransmitType::Stream(_), HostEndState::Readable { .. }) => {
+                        end.produce_stream(&mut *store, move |store| ends.source(store, id))
+                    }
+                    (TransmitType::Future(_), HostEndState::Readable { .. }) => {
+                        end.produce_future(&mut *store, move |store| ends.value(store, id))
+                    }
+                    (TransmitType::Stream(_), _) => {
+                        end.consume_stream(&mut *store, move |store, r| ends.sink(store, id, r))
+                    }
+                    (TransmitType::Future(_), _) => {
+                        end.consume_future(&mut *store, move |store, r| ends.settle(store, id, r))
+                    }
+                });
+            }
+            out
+        }
+    }
+
+    /// Every export takes a number `id` of a stream or future of the host.
+    ///
+    /// * `read(id, n + 16 * h)` reads a stream with a buffer of `n` bytes and
+    ///   returns them as decimal digits. With `h` it waits for host call `h`
+    ///   after the stream has ended, and only then drops its end.
+    /// * `late(id, n)` waits for host call `10 * id` before it does the same.
+    /// * `two(id, _)` reads one byte of the streams `id` and `id + 1` each, and
+    ///   returns them as two digits.
+    /// * `await(id, h)` returns the value of a future. With `h` it waits for
+    ///   host call `h` after the read, and only then drops its end.
+    /// * `write(id, n)` writes the bytes 1 to `n` and returns the code of the
+    ///   event. `leave-write` returns at once and leaves the write pending.
+    /// * `give(id, m)` gives the host a future. It waits for host call `10 * id`
+    ///   and then writes 7 (`m` = 0), writes 7 and waits for that (`m` = 1), or
+    ///   writes 7 at once and then waits for host call `10 * id` with its end
+    ///   (`m` = 2). It returns 50 for an immediate write, else 100 plus the code.
+    /// * `cancel(id, _)` cancels a read, and waits for host call `10 * id`.
+    /// * `leave-read(id, _)` leaves a read pending and returns at once.
+    /// * `pair(id, _)` makes the host pipe a future of its own, and waits for
+    ///   host call `10 * id`.
+    /// * `get` reads a future of the guest, which `put(id, _)` writes with the
+    ///   result of host call `id`.
+    const ENDS: &str = r#"
+(component
+  (type $bytes (stream u8))
+  (type $value (future u32))
+  (import "call" (func $call async (param "id" u32) (result u32)))
+  (import "source" (func $source (param "id" u32) (result $bytes)))
+  (import "value" (func $value-of (param "id" u32) (result $value)))
+  (import "sink" (func $sink (param "id" u32) (param "s" $bytes)))
+  (import "settle" (func $settle (param "id" u32) (param "f" $value)))
+  (import "pair" (func $pair (param "id" u32)))
+  (core module $memory (memory (export "mem") 1))
+  (core instance $memory (instantiate $memory))
+  (core func $call (canon lower (func $call) async (memory (core memory $memory "mem"))))
+  (core func $source (canon lower (func $source)))
+  (core func $value-of (canon lower (func $value-of)))
+  (core func $sink (canon lower (func $sink)))
+  (core func $settle (canon lower (func $settle)))
+  (core func $pair (canon lower (func $pair)))
+  (core func $return (canon task.return (result u32)))
+  (core func $set.new (canon waitable-set.new))
+  (core func $set.drop (canon waitable-set.drop))
+  (core func $join (canon waitable.join))
+  (core func $subtask.drop (canon subtask.drop))
+  (core func $context.get (canon context.get i32 0))
+  (core func $context.set (canon context.set i32 0))
+  (core func $s.new (canon stream.new $bytes))
+  (core func $s.read (canon stream.read $bytes async (memory (core memory $memory "mem"))))
+  (core func $s.write (canon stream.write $bytes async (memory (core memory $memory "mem"))))
+  (core func $s.cancel (canon stream.cancel-read $bytes async))
+  (core func $s.drop-r (canon stream.drop-readable $bytes))
+  (core func $s.drop-w (canon stream.drop-writable $bytes))
+  (core func $f.new (canon future.new $value))
+  (core func $f.read (canon future.read $value async (memory (core memory $memory "mem"))))
+  (core func $f.write (canon future.write $value async (memory (core memory $memory "mem"))))
+  (core func $f.drop-r (canon future.drop-readable $value))
+  (core func $f.drop-w (canon future.drop-writable $value))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "call" (func $call (param i32 i32) (result i32)))
+    (import "" "source" (func $source (param i32) (result i32)))
+    (import "" "value" (func $value (param i32) (result i32)))
+    (import "" "sink" (func $sink (param i32 i32)))
+    (import "" "settle" (func $settle (param i32 i32)))
+    (import "" "pair" (func $pair (param i32)))
+    (import "" "return" (func $return (param i32)))
+    (import "" "set.new" (func $set.new (result i32)))
+    (import "" "set.drop" (func $set.drop (param i32)))
+    (import "" "join" (func $join (param i32 i32)))
+    (import "" "subtask.drop" (func $subtask.drop (param i32)))
+    (import "" "context.get" (func $context.get (result i32)))
+    (import "" "context.set" (func $context.set (param i32)))
+    (import "" "s.new" (func $s.new (result i64)))
+    (import "" "s.read" (func $s.read (param i32 i32 i32) (result i32)))
+    (import "" "s.write" (func $s.write (param i32 i32 i32) (result i32)))
+    (import "" "s.cancel" (func $s.cancel (param i32) (result i32)))
+    (import "" "s.drop-r" (func $s.drop-r (param i32)))
+    (import "" "s.drop-w" (func $s.drop-w (param i32)))
+    (import "" "f.new" (func $f.new (result i64)))
+    (import "" "f.read" (func $f.read (param i32 i32) (result i32)))
+    (import "" "f.write" (func $f.write (param i32 i32) (result i32)))
+    (import "" "f.drop-r" (func $f.drop-r (param i32)))
+    (import "" "f.drop-w" (func $f.drop-w (param i32)))
+
+    ;; A task block has the set, the end, the result so far, the second
+    ;; parameter, at 20 the host call to wait for, at 24 whether `late` has begun
+    ;; to read, and at 32 the buffer.
+    ;; Address 256 is the writable end for `put`.
+    (global $next (mut i32) (i32.const 1024))
+    (func $task (param $n i32) (result i32)
+      (local $b i32)
+      (local.set $b (global.get $next))
+      (global.set $next (i32.add (global.get $next) (i32.const 128)))
+      (call $context.set (local.get $b))
+      (i32.store (local.get $b) (call $set.new))
+      (i32.store offset=12 (local.get $b) (local.get $n))
+      (local.get $b))
+    (func $wait (param $b i32) (result i32)
+      (i32.or (i32.shl (i32.load (local.get $b)) (i32.const 4)) (i32.const 2)))
+    ;; Fails unless an operation has blocked, and waits for its end.
+    (func $blocked (param $b i32) (param $end i32) (param $code i32)
+      (if (i32.ne (local.get $code) (i32.const -1)) (then unreachable))
+      (call $join (local.get $end) (i32.load (local.get $b))))
+    (func $wait-call (param $b i32) (param $id i32) (result i32)
+      (local $status i32)
+      (local.set $status
+        (call $call (local.get $id) (i32.add (local.get $b) (i32.const 64))))
+      (if (i32.ne (i32.and (local.get $status) (i32.const 15)) (i32.const 1))
+        (then unreachable))
+      (call $join (i32.shr_u (local.get $status) (i32.const 4)) (i32.load (local.get $b)))
+      (call $wait (local.get $b)))
+    (func $exit (param $result i32) (result i32)
+      (call $return (local.get $result))
+      (i32.const 0))
+    ;; Like $exit for a task that has dropped everything it waited for.
+    (func $finish (param $result i32) (result i32)
+      (call $set.drop (i32.load (call $context.get)))
+      (call $exit (local.get $result)))
+    ;; Returns whether an event is the end of a host call, and drops that.
+    (func $called (param $event i32) (param $h i32) (result i32)
+      (if (i32.ne (local.get $event) (i32.const 1)) (then (return (i32.const 0))))
+      (call $subtask.drop (local.get $h))
+      (i32.const 1))
+
+    ;; Adds the bytes of a read to the result. Returns whether the stream ended.
+    (func $got (param $b i32) (param $code i32) (result i32)
+      (local $i i32)
+      (block $done
+        (loop $again
+          (br_if $done
+            (i32.ge_u (local.get $i) (i32.shr_u (local.get $code) (i32.const 4))))
+          (i32.store offset=8 (local.get $b)
+            (i32.add
+              (i32.mul (i32.load offset=8 (local.get $b)) (i32.const 10))
+              (i32.load8_u offset=32 (i32.add (local.get $b) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $again)))
+      (i32.and (local.get $code) (i32.const 1)))
+    (func $read-end (param $b i32) (result i32)
+      (if (i32.load offset=20 (local.get $b))
+        (then (return
+          (call $wait-call (local.get $b) (i32.load offset=20 (local.get $b))))))
+      (call $s.drop-r (i32.load offset=4 (local.get $b)))
+      (call $finish (i32.load offset=8 (local.get $b))))
+    ;; Reads until a read blocks or the stream ends.
+    (func $pump (param $b i32) (result i32)
+      (local $code i32)
+      (loop $again
+        (local.set $code
+          (call $s.read
+            (i32.load offset=4 (local.get $b))
+            (i32.add (local.get $b) (i32.const 32))
+            (i32.load offset=12 (local.get $b))))
+        (if (i32.eq (local.get $code) (i32.const -1))
+          (then (return (call $wait (local.get $b)))))
+        (br_if $again (i32.eqz (call $got (local.get $b) (local.get $code)))))
+      (call $read-end (local.get $b)))
+    (func $open (param $id i32) (param $n i32) (result i32)
+      (local $b i32)
+      (local.set $b (call $task (i32.and (local.get $n) (i32.const 15))))
+      (i32.store offset=20 (local.get $b) (i32.shr_u (local.get $n) (i32.const 4)))
+      (i32.store offset=4 (local.get $b) (call $source (local.get $id)))
+      (call $join (i32.load offset=4 (local.get $b)) (i32.load (local.get $b)))
+      (local.get $b))
+    (func (export "read") (param $id i32) (param $n i32) (result i32)
+      (call $pump (call $open (local.get $id) (local.get $n))))
+    (func $read-cb (export "read-cb") (param $event i32) (param $h i32) (param $code i32)
+      (result i32)
+      (local $b i32)
+      (local.set $b (call $context.get))
+      (if (call $called (local.get $event) (local.get $h))
+        (then
+          (i32.store offset=20 (local.get $b) (i32.const 0))
+          (return (call $read-end (local.get $b)))))
+      (if (i32.ne (local.get $event) (i32.const 2)) (then unreachable))
+      (if (call $got (local.get $b) (local.get $code))
+        (then (return (call $read-end (local.get $b)))))
+      (call $pump (local.get $b)))
+    (func (export "late") (param $id i32) (param $n i32) (result i32)
+      (call $wait-call
+        (call $open (local.get $id) (local.get $n))
+        (i32.mul (local.get $id) (i32.const 10))))
+    (func (export "late-cb") (param $event i32) (param $h i32) (param i32) (result i32)
+      ;; The second host call is the one after the end of the stream.
+      (if (i32.and
+            (i32.eq (local.get $event) (i32.const 1))
+            (i32.eqz (i32.load offset=24 (call $context.get))))
+        (then
+          (call $subtask.drop (local.get $h))
+          (i32.store offset=24 (call $context.get) (i32.const 1))
+          (return (call $pump (call $context.get)))))
+      (call $read-cb (local.get 0) (local.get 1) (local.get 2)))
+
+    (func (export "two") (param $id i32) (param i32) (result i32)
+      (local $b i32) (local $i i32) (local $end i32)
+      (local.set $b (call $task (i32.const 2)))
+      (loop $again
+        (local.set $end (call $source (i32.add (local.get $id) (local.get $i))))
+        (call $blocked (local.get $b) (local.get $end)
+          (call $s.read
+            (local.get $end)
+            (i32.add (i32.add (local.get $b) (i32.const 32)) (local.get $i))
+            (i32.const 1)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $again (i32.lt_u (local.get $i) (i32.const 2))))
+      (call $wait (local.get $b)))
+    (func (export "two-cb") (param i32) (param $end i32) (param i32) (result i32)
+      (local $b i32)
+      (local.set $b (call $context.get))
+      (call $s.drop-r (local.get $end))
+      (i32.store offset=12 (local.get $b)
+        (i32.sub (i32.load offset=12 (local.get $b)) (i32.const 1)))
+      (if (i32.load offset=12 (local.get $b))
+        (then (return (call $wait (local.get $b)))))
+      (call $finish
+        (i32.add
+          (i32.mul (i32.load8_u offset=32 (local.get $b)) (i32.const 10))
+          (i32.load8_u offset=33 (local.get $b)))))
+
+    (func (export "await") (param $id i32) (param $hold i32) (result i32)
+      (local $b i32)
+      (local.set $b (call $task (local.get $hold)))
+      (i32.store offset=4 (local.get $b) (call $value (local.get $id)))
+      (call $blocked (local.get $b) (i32.load offset=4 (local.get $b))
+        (call $f.read
+          (i32.load offset=4 (local.get $b))
+          (i32.add (local.get $b) (i32.const 32))))
+      (call $wait (local.get $b)))
+    (func (export "await-cb") (param $event i32) (param $h i32) (param i32) (result i32)
+      (local $b i32)
+      (local.set $b (call $context.get))
+      (drop (call $called (local.get $event) (local.get $h)))
+      (if (i32.and
+            (i32.eq (local.get $event) (i32.const 4))
+            (i32.ne (i32.load offset=12 (local.get $b)) (i32.const 0)))
+        (then (return
+          (call $wait-call (local.get $b) (i32.load offset=12 (local.get $b))))))
+      (call $f.drop-r (i32.load offset=4 (local.get $b)))
+      (call $finish (i32.load offset=32 (local.get $b))))
+
+    (func $write (export "write") (param $id i32) (param $n i32) (result i32)
+      (local $b i32) (local $ends i64)
+      (local.set $b (call $task (local.get $n)))
+      (local.set $ends (call $s.new))
+      (i32.store offset=4 (local.get $b)
+        (i32.wrap_i64 (i64.shr_u (local.get $ends) (i64.const 32))))
+      (call $sink (local.get $id) (i32.wrap_i64 (local.get $ends)))
+      (i64.store offset=32 (local.get $b) (i64.const 0x0807060504030201))
+      (call $blocked (local.get $b) (i32.load offset=4 (local.get $b))
+        (call $s.write
+          (i32.load offset=4 (local.get $b))
+          (i32.add (local.get $b) (i32.const 32))
+          (local.get $n)))
+      (call $wait (local.get $b)))
+    (func (export "write-cb") (param $event i32) (param $end i32) (param $code i32) (result i32)
+      (if (i32.ne (local.get $event) (i32.const 3)) (then unreachable))
+      (call $s.drop-w (local.get $end))
+      (call $finish (local.get $code)))
+    (func (export "leave-write") (param $id i32) (param $n i32) (result i32)
+      (drop (call $write (local.get $id) (local.get $n)))
+      (call $exit (i32.const 1)))
+
+    (func $give-write (param $b i32) (result i32)
+      (call $f.write
+        (i32.load offset=4 (local.get $b))
+        (i32.add (local.get $b) (i32.const 32))))
+    (func (export "give") (param $id i32) (param $mode i32) (result i32)
+      (local $b i32) (local $ends i64)
+      (local.set $b (call $task (local.get $mode)))
+      (local.set $ends (call $f.new))
+      (i32.store offset=4 (local.get $b)
+        (i32.wrap_i64 (i64.shr_u (local.get $ends) (i64.const 32))))
+      (call $settle (local.get $id) (i32.wrap_i64 (local.get $ends)))
+      (i32.store offset=32 (local.get $b) (i32.const 7))
+      (if (i32.eq (local.get $mode) (i32.const 1))
+        (then
+          (call $blocked (local.get $b) (i32.load offset=4 (local.get $b))
+            (call $give-write (local.get $b)))
+          (return (call $wait (local.get $b)))))
+      (call $wait-call (local.get $b) (i32.mul (local.get $id) (i32.const 10))))
+    (func (export "give-cb") (param $event i32) (param $h i32) (param $code i32) (result i32)
+      (local $b i32) (local $result i32)
+      (local.set $b (call $context.get))
+      (drop (call $called (local.get $event) (local.get $h)))
+      (local.set $result (i32.add (i32.const 100) (local.get $code)))
+      ;; For mode 2 the write comes first, and then another host call.
+      (if (i32.and
+            (i32.eq (local.get $event) (i32.const 1))
+            (i32.ne (i32.load offset=12 (local.get $b)) (i32.const 3)))
+        (then
+          (if (call $give-write (local.get $b)) (then unreachable))
+          (if (i32.eq (i32.load offset=12 (local.get $b)) (i32.const 2))
+            (then
+              (i32.store offset=12 (local.get $b) (i32.const 3))
+              (return (call $wait-call (local.get $b) (i32.const 77)))))))
+      (if (i32.eq (local.get $event) (i32.const 1))
+        (then (local.set $result (i32.const 50))))
+      (call $f.drop-w (i32.load offset=4 (local.get $b)))
+      (call $finish (local.get $result)))
+
+    (func $read-one (param $id i32) (result i32)
+      (local $b i32)
+      (local.set $b (call $open (local.get $id) (i32.const 1)))
+      (call $blocked (local.get $b) (i32.load offset=4 (local.get $b))
+        (call $s.read
+          (i32.load offset=4 (local.get $b))
+          (i32.add (local.get $b) (i32.const 32))
+          (i32.const 1)))
+      (local.get $b))
+    (func (export "cancel") (param $id i32) (param i32) (result i32)
+      (local $b i32)
+      (local.set $b (call $read-one (local.get $id)))
+      (call $blocked (local.get $b) (i32.load offset=4 (local.get $b))
+        (call $s.cancel (i32.load offset=4 (local.get $b))))
+      (call $wait-call (local.get $b) (i32.mul (local.get $id) (i32.const 10))))
+    (func (export "leave-read") (param $id i32) (param i32) (result i32)
+      (drop (call $read-one (local.get $id)))
+      (call $exit (i32.const 1)))
+    (func (export "pair") (param $id i32) (param i32) (result i32)
+      (call $pair (local.get $id))
+      (call $wait-call (call $task (i32.const 0)) (i32.mul (local.get $id) (i32.const 10))))
+    (func (export "one-cb") (param i32 i32 i32) (result i32)
+      (call $exit (i32.const 1)))
+
+    (func (export "get") (param i32 i32) (result i32)
+      (local $b i32) (local $ends i64)
+      (local.set $b (call $task (i32.const 0)))
+      (local.set $ends (call $f.new))
+      (i32.store (i32.const 256)
+        (i32.wrap_i64 (i64.shr_u (local.get $ends) (i64.const 32))))
+      (i32.store offset=4 (local.get $b) (i32.wrap_i64 (local.get $ends)))
+      (call $blocked (local.get $b) (i32.load offset=4 (local.get $b))
+        (call $f.read
+          (i32.load offset=4 (local.get $b))
+          (i32.add (local.get $b) (i32.const 32))))
+      (call $wait (local.get $b)))
+    (func (export "put") (param $id i32) (param i32) (result i32)
+      (call $wait-call (call $task (i32.const 0)) (local.get $id)))
+    (func (export "put-cb") (param $event i32) (param $h i32) (param i32) (result i32)
+      (drop (call $called (local.get $event) (local.get $h)))
+      (if (call $f.write
+            (i32.load (i32.const 256))
+            (i32.add (call $context.get) (i32.const 64)))
+        (then unreachable))
+      (call $f.drop-w (i32.load (i32.const 256)))
+      (call $finish (i32.const 1))))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "mem" (memory $memory "mem"))
+    (export "call" (func $call))
+    (export "source" (func $source))
+    (export "value" (func $value-of))
+    (export "sink" (func $sink))
+    (export "settle" (func $settle))
+    (export "pair" (func $pair))
+    (export "return" (func $return))
+    (export "set.new" (func $set.new))
+    (export "set.drop" (func $set.drop))
+    (export "join" (func $join))
+    (export "subtask.drop" (func $subtask.drop))
+    (export "context.get" (func $context.get))
+    (export "context.set" (func $context.set))
+    (export "s.new" (func $s.new))
+    (export "s.read" (func $s.read))
+    (export "s.write" (func $s.write))
+    (export "s.cancel" (func $s.cancel))
+    (export "s.drop-r" (func $s.drop-r))
+    (export "s.drop-w" (func $s.drop-w))
+    (export "f.new" (func $f.new))
+    (export "f.read" (func $f.read))
+    (export "f.write" (func $f.write))
+    (export "f.drop-r" (func $f.drop-r))
+    (export "f.drop-w" (func $f.drop-w))))))
+  (type $f (func async (param "id" u32) (param "n" u32) (result u32)))
+  (func (export "read") (type $f)
+    (canon lift (core func $i "read") async (callback (core func $i "read-cb"))))
+  (func (export "late") (type $f)
+    (canon lift (core func $i "late") async (callback (core func $i "late-cb"))))
+  (func (export "two") (type $f)
+    (canon lift (core func $i "two") async (callback (core func $i "two-cb"))))
+  (func (export "await") (type $f)
+    (canon lift (core func $i "await") async (callback (core func $i "await-cb"))))
+  (func (export "write") (type $f)
+    (canon lift (core func $i "write") async (callback (core func $i "write-cb"))))
+  (func (export "leave-write") (type $f)
+    (canon lift (core func $i "leave-write") async (callback (core func $i "one-cb"))))
+  (func (export "give") (type $f)
+    (canon lift (core func $i "give") async (callback (core func $i "give-cb"))))
+  (func (export "cancel") (type $f)
+    (canon lift (core func $i "cancel") async (callback (core func $i "one-cb"))))
+  (func (export "leave-read") (type $f)
+    (canon lift (core func $i "leave-read") async (callback (core func $i "one-cb"))))
+  (func (export "pair") (type $f)
+    (canon lift (core func $i "pair") async (callback (core func $i "one-cb"))))
+  (func (export "get") (type $f)
+    (canon lift (core func $i "get") async (callback (core func $i "await-cb"))))
+  (func (export "put") (type $f)
+    (canon lift (core func $i "put") async (callback (core func $i "put-cb")))))
+"#;
+
+    /// Runs one call until it waits.
+    async fn waiting(
+        component: &Component,
+        name: &str,
+        id: u32,
+        n: u32,
+    ) -> Result<(Agent, Running)> {
+        let mut agent = Agent::new(component).await?;
+        let call = agent.start(name, id, n)?;
+        agent.settle().await?;
+        Ok((agent, call))
+    }
+
+    /// Restores `image` and stages the call that continues its only task.
+    async fn continued(
+        component: &Component,
+        image: &Image,
+        ids: &[u32],
+        name: &str,
+    ) -> Result<(Agent, Running)> {
+        let mut agent = Agent::restore(component, image, ids).await?;
+        let call = agent.start(name, 0, 0)?;
+        Ok((agent, call))
+    }
+
+    fn readable(pending: Option<StreamReadImage>) -> HostEndState {
+        HostEndState::Readable { pending }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_read_gets_every_item_of_the_host_once() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        for ready_at_once in [true, false] {
+            let (mut agent, call) = waiting(&component, "read", 1, 3).await?;
+            agent.host.2.send(1, &[1, 2]);
+            agent.settle().await?;
+            let image = agent.capture()?;
+            assert_eq!(image.locals.host_ends, [Some(1)]);
+            assert!(matches!(
+                image.tasks.host_ends[0].state,
+                HostEndState::Readable {
+                    pending: Some(StreamReadImage {
+                        task: 0,
+                        count: 3,
+                        ..
+                    })
+                }
+            ));
+
+            let (mut copy, copy_call) = continued(&component, &image, &[], "read").await?;
+            assert_eq!(copy.host.2.take_log(), [""; 0], "nothing runs yet");
+            if ready_at_once {
+                copy.host.2.send(1, &[3, 4]);
+                copy.settle().await?;
+            } else {
+                copy.settle().await?;
+                assert_eq!(copy.host.2.take_log(), ["poll 1"]);
+                // The waiting read is the same one, so the image is too.
+                let again = copy.capture()?;
+                assert_eq!(again.tasks, image.tasks);
+                assert_eq!(again.handles, image.handles);
+                assert_eq!(again.locals.host_ends, [Some(1)]);
+                copy.host.2.send(1, &[3, 4]);
+            }
+            copy.host.2.send(1, &[5]);
+            copy.host.2.end(1);
+            assert_eq!(copy.finish(copy_call).await?, 12345);
+            assert!(copy.is_idle());
+
+            // The captured store goes on by itself.
+            agent.host.2.send(1, &[6]);
+            agent.host.2.end(1);
+            assert_eq!(agent.finish(call).await?, 126);
+            assert!(agent.is_idle());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_ends_of_one_type_are_not_swapped() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let (mut agent, _) = waiting(&component, "two", 1, 0).await?;
+        let image = agent.capture()?;
+        assert_eq!(image.locals.host_ends, [Some(1), Some(2)]);
+        assert_eq!(image.tasks.host_ends[0].ty, image.tasks.host_ends[1].ty);
+        for order in [[1, 2], [2, 1]] {
+            let (mut agent, call) = continued(&component, &image, &[], "two").await?;
+            for id in order {
+                agent.host.2.send(id, &[u8::try_from(id + 3)?]);
+                agent.settle().await?;
+            }
+            assert_eq!(agent.finish(call).await?, 45);
+        }
+        // The runtime refuses the host's parts in another order.
+        let mut agent = Agent::without_tasks(&component, &image).await?;
+        let ends = agent.host.2.clone();
+        let mut host_ends = ends.restore(&mut agent.store, &image);
+        host_ends.reverse();
+        let error = agent.restore_with(&image, vec![], host_ends).unwrap_err();
+        assert!(error.to_string().contains("in their order"), "{error}");
+        assert!(agent.is_idle());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_the_guest_does_not_read_is_carried() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let (mut agent, _) = waiting(&component, "late", 1, 4).await?;
+        let image = agent.capture()?;
+        assert_eq!(image.tasks.host_ends[0].state, readable(None));
+        let (mut agent, call) = continued(&component, &image, &[10], "late").await?;
+        agent.host.2.send(1, &[1, 2]);
+        agent.host.2.end(1);
+        agent.settle().await?;
+        assert_eq!(agent.host.2.take_log(), [""; 0], "the guest has not read");
+        agent.complete(10, 0).await?;
+        assert_eq!(agent.finish(call).await?, 12);
+        assert!(agent.is_idle());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_waiting_read_of_a_future_tells_its_observer_at_delivery() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let (mut agent, _) = waiting(&component, "await", 1, 0).await?;
+        let image = agent.capture()?;
+        for ready_at_once in [true, false] {
+            let (mut agent, call) = continued(&component, &image, &[], "await").await?;
+            if !ready_at_once {
+                agent.settle().await?;
+            }
+            agent.host.2.resolve(1, 1234);
+            assert_eq!(agent.host.2.take_log(), [""; 0]);
+            assert_eq!(agent.finish(call).await?, 1234);
+            assert_eq!(agent.host.2.take_log(), ["Delivered 1"]);
+            assert!(agent.is_idle());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ends_that_are_done_need_no_part_of_the_host() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+
+        // The value of a future was read.
+        let (mut agent, _) = waiting(&component, "await", 1, 5).await?;
+        agent.host.2.resolve(1, 1234);
+        agent.settle().await?;
+        let image = agent.capture()?;
+        assert_eq!(image.tasks.host_ends[0].state, HostEndState::ReadableDone);
+        let (mut agent, call) = continued(&component, &image, &[5], "await").await?;
+        agent.settle().await?;
+        let again = agent.capture()?;
+        assert_eq!(again.tasks, image.tasks);
+        agent.complete(5, 0).await?;
+        assert_eq!(agent.finish(call).await?, 1234);
+        assert!(agent.is_idle());
+
+        // Two streams have ended. The guest heard of it with an event and at
+        // once.
+        let mut agent = Agent::new(&component).await?;
+        agent.start("read", 1, 3 + 16 * 5)?;
+        agent.start("late", 2, 3 + 16 * 6)?;
+        agent.settle().await?;
+        agent.host.2.send(2, &[3]);
+        agent.host.2.end(2);
+        agent.complete(20, 0).await?;
+        agent.host.2.send(1, &[1, 2]);
+        agent.host.2.end(1);
+        agent.settle().await?;
+        let image = agent.capture()?;
+        let states: Vec<_> = image.tasks.host_ends.iter().map(|end| end.state).collect();
+        assert_eq!(states, [HostEndState::ReadableDone; 2]);
+        let mut agent = Agent::restore(&component, &image, &[6, 5]).await?;
+        let read = agent.start("read", 0, 0)?;
+        let late = agent.start("late", 0, 0)?;
+        agent.settle().await?;
+        agent.complete(5, 0).await?;
+        agent.complete(6, 0).await?;
+        assert_eq!(agent.finish(read).await?, 12);
+        assert_eq!(agent.finish(late).await?, 3);
+        assert!(agent.is_idle());
+
+        // The guest has written the value of a future.
+        let (mut agent, _) = waiting(&component, "give", 1, 2).await?;
+        agent.host.2.open(1);
+        agent.complete(10, 0).await?;
+        assert_eq!(agent.host.2.written(), [(1, 7)]);
+        let image = agent.capture()?;
+        assert_eq!(image.tasks.host_ends[0].state, HostEndState::WritableDone);
+        let (mut agent, call) = continued(&component, &image, &[77], "give").await?;
+        agent.settle().await?;
+        agent.complete(77, 0).await?;
+        assert_eq!(agent.finish(call).await?, 50);
+        assert_eq!(agent.host.2.written(), [], "the value is not sent again");
+        assert!(agent.is_idle());
+        Ok(())
+    }
+
+    /// The guest keeps the future of `consume-body` like this while it reads.
+    #[tokio::test]
+    async fn a_future_that_the_guest_has_not_written_is_carried() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        for id in [1, 51] {
+            let (mut agent, _) = waiting(&component, "give", id, 0).await?;
+            let image = agent.capture()?;
+            assert_eq!(
+                image.tasks.host_ends[0].state,
+                HostEndState::Writable { pending: None }
+            );
+            let (mut agent, call) = continued(&component, &image, &[id * 10], "give").await?;
+            agent.settle().await?;
+            agent.host.2.open(id);
+            agent.complete(id * 10, 0).await?;
+            assert_eq!(agent.finish(call).await?, 50);
+            assert_eq!(agent.host.2.written(), [(id, 7)]);
+            assert!(agent.is_idle());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_waiting_write_goes_to_the_new_consumer_once() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        // (export, second parameter, result, what the host gets)
+        let cases = [
+            ("write", 3, 3 << 4, vec![1, 2, 3]),
+            ("give", 1, 100, vec![7]),
+        ];
+        for (name, n, result, items) in cases {
+            for id in [1, 51] {
+                let items: Vec<_> = items.iter().map(|item| (id, *item)).collect();
+                let starts = if id == 1 {
+                    vec![]
+                } else {
+                    vec![format!("write {id}")]
+                };
+                for ready_at_once in [true, false] {
+                    let (mut agent, call) = waiting(&component, name, id, n).await?;
+                    assert_eq!(agent.host.2.take_log(), starts);
+                    let image = agent.capture()?;
+                    assert!(matches!(
+                        image.tasks.host_ends[0].state,
+                        HostEndState::Writable { pending: Some(_) }
+                    ));
+
+                    let (mut copy, copy_call) = continued(&component, &image, &[], name).await?;
+                    assert_eq!(copy.host.2.take_log(), [""; 0]);
+                    if !ready_at_once {
+                        copy.settle().await?;
+                        assert_eq!(copy.capture()?.tasks, image.tasks);
+                    }
+                    copy.host.2.open(id);
+                    assert_eq!(copy.finish(copy_call).await?, result, "{name}");
+                    assert_eq!(copy.host.2.written(), items);
+                    assert_eq!(copy.host.2.take_log(), starts);
+                    assert!(copy.is_idle());
+
+                    assert_eq!(agent.host.2.written(), []);
+                    agent.host.2.open(id);
+                    assert_eq!(agent.finish(call).await?, result);
+                    assert_eq!(agent.host.2.written(), items);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The bindings of `wit-bindgen` leave such a write when they drop a future
+    /// that has no value yet.
+    #[tokio::test]
+    async fn a_write_that_outlives_its_task_is_carried_without_tasks() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let (mut agent, call) = waiting(&component, "leave-write", 1, 3).await?;
+        assert_eq!(agent.finish(call).await?, 1);
+        let image = agent.capture()?;
+        assert!(image.tasks.tasks.is_empty());
+        let mut agent = Agent::restore(&component, &image, &[]).await?;
+        agent.settle().await?;
+        assert_eq!(agent.capture()?.tasks, image.tasks);
+        agent.host.2.open(1);
+        agent.settle().await?;
+        assert_eq!(agent.host.2.written(), [(1, 1), (1, 2), (1, 3)]);
+        assert!(agent.refusal().contains("undelivered event"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_the_host_has_not_piped_is_carried() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let (mut agent, _) = waiting(&component, "give", 30, 1).await?;
+        let image = agent.capture()?;
+        assert_eq!(image.locals.host_ends, [Some(30)]);
+        let (mut agent, call) = continued(&component, &image, &[], "give").await?;
+        agent.settle().await?;
+        let again = agent.capture()?;
+        assert_eq!(again.tasks, image.tasks);
+        // A write that started before the pipe is different from one after it.
+        let ends = agent.host.2.clone();
+        ends.pipe_kept(&mut agent.store, 30)?;
+        agent.settle().await?;
+        assert!(agent.refusal().contains("before the host piped"));
+        ends.open(30);
+        assert_eq!(agent.finish(call).await?, 100);
+        assert_eq!(ends.written(), [(30, 7)]);
+
+        // The embedder may also close the reader. The guest gets to know.
+        let mut agent = Agent::without_tasks(&component, &image).await?;
+        let end = image.tasks.host_ends[0]
+            .consume_future(&mut agent.store, |store, mut reader: FutureReader<u32>| {
+                reader.close(store)
+            });
+        agent.restore_with(&image, vec![], vec![end])?;
+        let call = agent.start("give", 0, 0)?;
+        assert_eq!(agent.finish(call).await?, 101);
+        assert!(agent.is_idle());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_embedder_carries_what_only_the_host_holds() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        // Number 1 is piped, and the host keeps the reader of number 30.
+        let mut agent = Agent::new(&component).await?;
+        agent.start("pair", 30, 0)?;
+        agent.start("pair", 1, 0)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        assert_eq!(image.locals.host_pairs, [1, 30]);
+        assert!(image.tasks.host_ends.is_empty());
+        // A consumer that has the value but does not take it yet is no
+        // different.
+        agent.host.2.resolve(1, 5);
+        agent.settle().await?;
+        assert_eq!(agent.capture()?.locals.host_pairs, [1, 30]);
+        agent.host.2.open(1);
+        agent.settle().await?;
+        assert_eq!(agent.capture()?.locals.host_pairs, [30]);
+
+        let (mut agent, _) = waiting(&component, "pair", 100, 0).await?;
+        let refusal = agent.refusal();
+        assert!(refusal.contains("has no identifier"), "{refusal}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_future_with_both_ends_in_the_guest_is_carried() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let mut agent = Agent::new(&component).await?;
+        agent.start("get", 0, 0)?;
+        agent.start("put", 4, 0)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        assert!(matches!(image.tasks.streams[0].ty, TransmitType::Future(_)));
+        let mut agent = Agent::restore(&component, &image, &[4]).await?;
+        let get = agent.start("get", 0, 0)?;
+        agent.start("put", 0, 0)?;
+        agent.settle().await?;
+        assert_eq!(agent.capture()?.tasks, image.tasks);
+        agent.complete(4, 99).await?;
+        assert_eq!(agent.finish(get).await?, 99);
+        assert!(agent.is_idle());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_producer_is_polled_before_the_last_host_call_has_started() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let mut agent = Agent::new(&component).await?;
+        for (name, id, n) in [("read", 1, 3), ("write", 51, 3), ("late", 2, 3)] {
+            agent.start(name, id, n)?;
+        }
+        agent.settle().await?;
+        let image = agent.capture()?;
+        let mut agent = Agent::without_tasks(&component, &image).await?;
+        let ends = agent.host.2.clone();
+        let (host, log) = (agent.host.clone(), ends.clone());
+        let call = image.tasks.calls[0].reissue_concurrent(
+            &mut agent.store,
+            move |_| {
+                log.log("before".into());
+                Ok(())
+            },
+            move |_: &Accessor<()>| Box::pin(host.call(20)),
+        );
+        let host_ends = ends.restore(&mut agent.store, &image);
+        agent.restore_with(&image, vec![call], host_ends)?;
+        ends.send(1, &[1]);
+        agent.start("read", 0, 0)?;
+        agent.start("write", 0, 0)?;
+        agent.settle().await?;
+        assert_eq!(ends.take_log(), [""; 0], "a task is missing");
+        agent.start("late", 0, 0)?;
+        agent.settle().await?;
+        assert_eq!(ends.take_log(), ["write 51", "before", "poll 1"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_ends_that_an_image_would_lose_are_refused() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let cases = [
+            ("read", 100, 3, "has no identifier"),
+            ("await", 100, 0, "has no identifier"),
+            ("write", 100, 3, "has no identifier"),
+            ("give", 100, 0, "has no identifier"),
+            ("cancel", 9, 0, "cancelled"),
+            ("write", 8, 3, "partly complete"),
+            ("leave-read", 1, 0, "a task that has exited"),
+        ];
+        for (name, id, n, message) in cases {
+            let (mut agent, _) = waiting(&component, name, id, n).await?;
+            let refusal = agent.refusal();
+            assert!(refusal.contains(message), "{name} {id}: {refusal}");
+        }
+
+        // A read has completed, but no task waits for its event.
+        let (mut agent, call) = waiting(&component, "leave-read", 1, 0).await?;
+        agent.finish(call).await?;
+        agent.host.2.send(1, &[1]);
+        agent.settle().await?;
+        let refusal = agent.refusal();
+        assert!(refusal.contains("undelivered event"), "{refusal}");
+        Ok(())
+    }
+
+    /// The value of a future of `wasi:http` can have strings, for which the
+    /// runtime calls `realloc` as the task that reads.
+    #[tokio::test]
+    async fn a_waiting_read_gets_a_value_that_needs_realloc() -> Result<()> {
+        const TEXTS: &str = r#"
+(component
+  (type $text (future string))
+  (import "text-of" (func $text-of (result $text)))
+  (core module $memory
+    (memory (export "mem") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      ;; The bytes go to a page that the capture did not have.
+      (if (i32.eq (memory.size) (i32.const 1))
+        (then (drop (memory.grow (i32.const 1)))))
+      (i32.const 65536)))
+  (core instance $memory (instantiate $memory))
+  (core func $text-of (canon lower (func $text-of)))
+  (core func $read (canon future.read $text async
+    (memory (core memory $memory "mem")) (realloc (core func $memory "realloc"))))
+  (core func $drop (canon future.drop-readable $text))
+  (core func $return (canon task.return (result u32)))
+  (core func $set.new (canon waitable-set.new))
+  (core func $join (canon waitable.join))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "text-of" (func $text-of (result i32)))
+    (import "" "read" (func $read (param i32 i32) (result i32)))
+    (import "" "drop" (func $drop (param i32)))
+    (import "" "return" (func $return (param i32)))
+    (import "" "set.new" (func $set.new (result i32)))
+    (import "" "join" (func $join (param i32 i32)))
+    (func (export "run") (param i32 i32) (result i32)
+      (local $f i32) (local $set i32)
+      (local.set $f (call $text-of))
+      (local.set $set (call $set.new))
+      (if (i32.ne (call $read (local.get $f) (i32.const 16)) (i32.const -1))
+        (then unreachable))
+      (call $join (local.get $f) (local.get $set))
+      (i32.or (i32.shl (local.get $set) (i32.const 4)) (i32.const 2)))
+    ;; Returns 100 times the length plus the last byte.
+    (func (export "cb") (param i32) (param $f i32) (param i32) (result i32)
+      (call $drop (local.get $f))
+      (call $return
+        (i32.add
+          (i32.mul (i32.load (i32.const 20)) (i32.const 100))
+          (i32.load8_u
+            (i32.sub
+              (i32.add (i32.load (i32.const 16)) (i32.load (i32.const 20)))
+              (i32.const 1)))))
+      (i32.const 0)))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "mem" (memory $memory "mem"))
+    (export "text-of" (func $text-of))
+    (export "read" (func $read))
+    (export "drop" (func $drop))
+    (export "return" (func $return))
+    (export "set.new" (func $set.new))
+    (export "join" (func $join))))))
+  (func (export "run") async (param "id" u32) (param "n" u32) (result u32)
+    (canon lift (core func $i "run") async (callback (core func $i "cb")))))
+"#;
+        let component = Component::new(&engine()?, TEXTS)?;
+        let (mut agent, _) = waiting(&component, "run", 0, 0).await?;
+        let image = agent.capture()?;
+        let mut agent = Agent::without_tasks(&component, &image).await?;
+        let end = image.tasks.host_ends[0].produce_future(&mut agent.store, |store| {
+            FutureReader::new(store, async { wasmtime::error::Ok("abc1".to_string()) })
+        });
+        agent.restore_with(&image, vec![], vec![end])?;
+        let call = agent.start("run", 0, 0)?;
+        assert_eq!(agent.finish(call).await?, 400 + u32::from(b'1'));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn items_that_the_host_has_produced_and_the_guest_not_read_are_refused() -> Result<()> {
+        // The guest reads one byte and then waits for a host call.
+        let text = ENDS.replace(
+            r#"(call $pump (local.get $b)))
+    (func (export "late")"#,
+            r#"(call $wait-call (local.get $b) (i32.const 6)))
+    (func (export "late")"#,
+        );
+        assert_ne!(text, ENDS);
+        let component = Component::new(&engine()?, text)?;
+        for (items, message) in [(vec![1], None), (vec![1, 2, 3], Some("produced 2 item(s)"))] {
+            let (mut agent, _) = waiting(&component, "read", 1, 1).await?;
+            agent.host.2.send(1, &items);
+            agent.settle().await?;
+            assert_eq!(agent.host.ids(), [6]);
+            match message {
+                None => drop(agent.capture()?),
+                Some(message) => {
+                    let refusal = agent.refusal();
+                    assert!(refusal.contains(message), "{refusal}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrong_host_ends_are_refused_before_anything_changes() -> Result<()> {
+        let component = Component::new(&engine()?, ENDS)?;
+        let mut agent = Agent::new(&component).await?;
+        agent.start("read", 1, 3)?;
+        agent.start("give", 2, 1)?;
+        agent.settle().await?;
+        let image = agent.capture()?;
+        let good = &image.tasks;
+        let (read, write) = (good.host_ends[0], good.host_ends[1]);
+        assert!(matches!(read.ty, TransmitType::Stream(_)));
+        assert!(matches!(write.ty, TransmitType::Future(_)));
+
+        // Host's parts that do not fit the good image.
+        let mut other = Agent::new(&component).await?;
+        for what in [
+            "none",
+            "type of a read",
+            "type of a write",
+            "kind",
+            "direction",
+            "store",
+        ] {
+            let mut agent = Agent::without_tasks(&component, &image).await?;
+            let ends = agent.host.2.clone();
+            let mut host_ends = ends.restore(&mut agent.store, &image);
+            let store = &mut agent.store;
+            let make_reader = |store: StoreContextMut<'_, ()>| {
+                FutureReader::new(store, async { wasmtime::error::Ok(1u32) })
+            };
+            match what {
+                "none" => drop(host_ends.pop()),
+                "type of a read" => {
+                    host_ends[0] =
+                        read.produce_stream(store, |store| StreamReader::new(store, vec![1u16]))
+                }
+                "type of a write" => {
+                    host_ends[1] = write.consume_future(store, |_, _: FutureReader<u8>| Ok(()))
+                }
+                "kind" => host_ends[0] = read.produce_future(store, make_reader),
+                "direction" => host_ends[1] = write.produce_future(store, make_reader),
+                "store" => host_ends = ends.restore(&mut other.store, &image),
+                _ => bail!("unknown case"),
+            }
+            let result = agent.restore_with(&image, vec![], host_ends);
+            assert!(result.is_err(), "{what}");
+            assert!(agent.is_idle(), "{what}");
+            let host_ends = ends.restore(&mut agent.store, &image);
+            agent.restore_with(&image, vec![], host_ends)?;
+        }
+
+        // Images that do not fit the instance.
+        let mut bad: Vec<(&str, SuspendedImage)> = Vec::new();
+        let mut add = |what, change: &dyn Fn(&mut SuspendedImage)| {
+            let mut image = good.clone();
+            change(&mut image);
+            assert_ne!(&image, good, "{what}");
+            bad.push((what, image));
+        };
+        fn pending_read(image: &mut SuspendedImage) -> &mut StreamReadImage {
+            match &mut image.host_ends[0].state {
+                HostEndState::Readable { pending } => pending.as_mut().unwrap(),
+                state => panic!("{state:?}"),
+            }
+        }
+        fn pending_write(image: &mut SuspendedImage) -> &mut StreamWriteImage {
+            match &mut image.host_ends[1].state {
+                HostEndState::Writable { pending } => pending.as_mut().unwrap(),
+                state => panic!("{state:?}"),
+            }
+        }
+        for wrong in [1000, u32::MAX] {
+            add("instance", &|i| i.host_ends[0].instance = wrong);
+            add("handle", &|i| i.host_ends[0].end.handle = wrong);
+            add("set", &|i| i.host_ends[0].end.set = Some(wrong));
+            add("stream type", &|i| {
+                i.host_ends[0].ty = TransmitType::Stream(wrong)
+            });
+            add("future type", &|i| {
+                i.host_ends[1].ty = TransmitType::Future(wrong)
+            });
+            add("task", &|i| pending_read(i).task = wrong);
+            add("options of a read", &|i| pending_read(i).options = wrong);
+            add("options of a write", &|i| pending_write(i).options = wrong);
+        }
+        for wrong in [65534, 65536, u32::MAX] {
+            add("address of a read", &|i| pending_read(i).address = wrong);
+            add("address of a write", &|i| pending_write(i).address = wrong);
+        }
+        for wrong in [0, 2, u32::MAX] {
+            add("length of a write", &|i| pending_write(i).count = wrong);
+        }
+        add("length of a read", &|i| pending_read(i).count = 1 << 28);
+        add("an end twice", &|i| i.host_ends.push(i.host_ends[0]));
+        for (what, tasks) in bad {
+            let mut agent = Agent::without_tasks(&component, &image).await?;
+            let ends = agent.host.2.clone();
+            let bad = Image {
+                locals: SuspendedLocals {
+                    contexts: image.locals.contexts.clone(),
+                    host_ends: vec![Some(1); tasks.host_ends.len()],
+                    ..Default::default()
+                },
+                tasks,
+                ..image.clone()
+            };
+            let host_ends = ends.restore(&mut agent.store, &bad);
+            assert!(
+                agent.restore_with(&bad, vec![], host_ends).is_err(),
+                "{what}"
+            );
+            assert!(agent.is_idle(), "{what}");
+            let handles = agent.instance.capture_handle_tables(&mut agent.store)?;
+            assert_eq!(handles, image.handles, "{what}");
+        }
         Ok(())
     }
 }
