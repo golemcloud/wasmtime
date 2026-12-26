@@ -104,7 +104,9 @@ pub struct SuspendedLocals {
     /// a consumer.
     ///
     /// The image holds nothing of these. The embedder must carry them itself,
-    /// or discard the image if it cannot.
+    /// or discard the image if it cannot. A producer can have given items that
+    /// its consumer has not taken yet. The runtime buffers this rest and the
+    /// capture does not report it, so only the embedder can know of it.
     pub host_pairs: Vec<u64>,
 }
 
@@ -329,6 +331,8 @@ pub(crate) enum Origin {
     /// The embedder's identifier of the host's part of a future or stream, on
     /// the end that the host holds.
     HostEnd(u64),
+    /// A restore made this readable end, and the guest does not have it yet.
+    Restored,
 }
 
 /// The number of items that a producer of the host has produced and the reader
@@ -366,6 +370,9 @@ pub(crate) struct SuspendedCalls {
     /// The instance whose restored tasks have their export calls, but do not
     /// all wait again yet. It stays set if their continuation fails.
     continuing: Option<Instance>,
+    /// The instance that [`Instance::restore_suspended`] changes. It stays set
+    /// if the restore fails.
+    restoring: Option<Instance>,
 }
 
 impl SuspendedCalls {
@@ -384,6 +391,9 @@ impl SuspendedCalls {
         }
         if self.continuing.is_some() {
             out.push("the restored tasks do not wait again yet".into());
+        }
+        if self.restoring.is_some() {
+            out.push("a restore of an instance has not finished or has failed".into());
         }
     }
 }
@@ -500,7 +510,7 @@ type AcceptReader = Box<dyn FnOnce(&mut dyn VMStore, TableId<TransmitHandle>) ->
 
 /// Makes the host's part of a [`HostEndImage`].
 enum AttachHostEnd {
-    /// Returns the reader that takes the place of the guest's readable end.
+    /// Makes the readable end that the guest gets.
     Produce(AlwaysMut<CreateReader>),
     /// Gets the readable end of what the guest writes.
     Consume(AlwaysMut<AcceptReader>),
@@ -517,23 +527,37 @@ pub struct HostEnd {
 }
 
 impl HostEndImage {
-    /// Gives this readable end of a future the reader that `create` returns,
-    /// which must be a new one from [`FutureReader::new`].
+    /// Gives this readable end of a future a new `producer`, as
+    /// [`FutureReader::new`] does.
     ///
-    /// `create` runs in [`Instance::restore_suspended`]. It must do what the
-    /// embedder does with each reader that it gives to a guest, such as
-    /// [`FutureReader::set_host_end_id`] and
-    /// [`FutureReader::register_terminal_observer`]. The producer is first
+    /// [`Instance::restore_suspended`] makes the reader and gives it to
+    /// `configure`, which does what the embedder does with each reader before a
+    /// guest gets it, such as [`FutureReader::set_host_end_id`] and
+    /// [`FutureReader::register_terminal_observer`]. It is an error if
+    /// `configure` closes, pipes or replaces the reader. The producer is first
     /// polled when the guest reads, or after the tasks have continued if a
     /// read already waits.
-    pub fn produce_future<T: 'static, R: ComponentType + 'static>(
+    pub fn produce_future<T, R>(
         &self,
         store: impl AsContextMut<Data = T>,
-        create: impl FnOnce(StoreContextMut<'_, T>) -> Result<FutureReader<R>> + Send + 'static,
-    ) -> HostEnd {
+        producer: impl FutureProducer<T, Item = R>,
+        configure: impl FnOnce(StoreContextMut<'_, T>, &mut FutureReader<R>) -> Result<()>
+        + Send
+        + 'static,
+    ) -> HostEnd
+    where
+        T: 'static,
+        R: Lower + Lift + Send + Sync + 'static,
+    {
         self.attach::<T, R>(store, true, |token| {
             AttachHostEnd::Produce(AlwaysMut::new(Box::new(move |store| {
-                Ok(create(token.as_context_mut(store))?.id())
+                let mut store = token.as_context_mut(store);
+                let mut reader = FutureReader::new(&mut store, producer)?;
+                let made = reader.id();
+                mark_restored_reader(store.0, made)?;
+                configure(store.as_context_mut(), &mut reader)?;
+                check_restored_reader(store.0, made, reader.id())?;
+                Ok(made)
             })))
         })
     }
@@ -543,14 +567,27 @@ impl HostEndImage {
     /// The guest has every item that the captured producer gave to its
     /// [`Destination`](crate::component::Destination), so the new producer
     /// starts with the next one.
-    pub fn produce_stream<T: 'static, R: ComponentType + 'static>(
+    pub fn produce_stream<T, R>(
         &self,
         store: impl AsContextMut<Data = T>,
-        create: impl FnOnce(StoreContextMut<'_, T>) -> Result<StreamReader<R>> + Send + 'static,
-    ) -> HostEnd {
+        producer: impl StreamProducer<T, Item = R>,
+        configure: impl FnOnce(StoreContextMut<'_, T>, &mut StreamReader<R>) -> Result<()>
+        + Send
+        + 'static,
+    ) -> HostEnd
+    where
+        T: 'static,
+        R: Lower + Lift + Send + Sync + 'static,
+    {
         self.attach::<T, R>(store, false, |token| {
             AttachHostEnd::Produce(AlwaysMut::new(Box::new(move |store| {
-                Ok(create(token.as_context_mut(store))?.id())
+                let mut store = token.as_context_mut(store);
+                let mut reader = StreamReader::new(&mut store, producer)?;
+                let made = reader.id();
+                mark_restored_reader(store.0, made)?;
+                configure(store.as_context_mut(), &mut reader)?;
+                check_restored_reader(store.0, made, reader.id())?;
+                Ok(made)
             })))
         })
     }
@@ -605,6 +642,40 @@ impl HostEndImage {
     }
 }
 
+/// Marks `read`, which is new. The store reuses the ids of closed ends, so an
+/// id alone does not tell whether an end is still the same one.
+fn mark_restored_reader(store: &mut StoreOpaque, read: TableId<TransmitHandle>) -> Result<()> {
+    let state = store.concurrent_state_mut()?;
+    state.get_mut(read)?.common.origin = Some(Origin::Restored);
+    Ok(())
+}
+
+/// Fails unless the reader that `configure` left behind, `configured`, is
+/// still the end `made` and nobody else has taken or used that.
+fn check_restored_reader(
+    store: &mut StoreOpaque,
+    made: TableId<TransmitHandle>,
+    configured: TableId<TransmitHandle>,
+) -> Result<()> {
+    const CHANGED: &str = "`configure` closed, piped or replaced the reader of the restored end";
+    let state = store.concurrent_state_mut()?;
+    let Some(TransmitHandle { common, state: id }) = state.get_mut(made).ok() else {
+        bail!("{CHANGED}");
+    };
+    let is_same = made == configured
+        && common.handle.is_none()
+        && matches!(common.origin.take(), Some(Origin::Restored));
+    let id = *id;
+    let transmit = state.get_mut(id)?;
+    let is_unused = matches!(transmit.read, ReadState::Open)
+        && matches!(
+            &transmit.write,
+            WriteState::HostReady { try_into, .. } if buffered_items(try_into) == Some(0)
+        );
+    ensure!(is_same && is_unused, "{CHANGED}");
+    Ok(())
+}
+
 impl<T> FutureReader<T> {
     /// Identifies the host's part of this future for
     /// [`Instance::capture_suspended`], which refuses a future with a part in
@@ -613,6 +684,14 @@ impl<T> FutureReader<T> {
     /// For a future of the host this is the producer, so set it before the
     /// reader goes to the guest. For a future of the guest it is what the
     /// embedder does with this reader, so set it before the reader is piped.
+    ///
+    /// A future that goes to the guest and comes back keeps its identifier. The
+    /// embedder must set a new one each time that it takes the reader over, or
+    /// it cannot tell the new use from the old one.
+    ///
+    /// The reader must belong to `store`. As for the other methods of a reader,
+    /// a wrong store is not always detected, and then another future or stream
+    /// can get the identifier.
     ///
     /// The capture returns `id` in [`SuspendedLocals`] and gives it no meaning.
     /// The embedder should not use one twice in a store. A later call replaces
@@ -780,6 +859,7 @@ impl Instance {
     /// * a stream or future has both ends in the guest, but in different
     ///   (sub)component instances, or has a pending write, a written value or a
     ///   dropped end that the guest does not know of;
+    /// * two handles name the same end of a stream or future;
     /// * the host's part of a stream or future has no identifier;
     /// * a producer of the host has produced items that the guest has not
     ///   read, or the host has taken a part of a pending write;
@@ -987,6 +1067,10 @@ impl Instance {
     /// after this function has returned or in a closure, because the store must
     /// be idle before.
     ///
+    /// The closures cannot call into this instance. A concurrent call fails, and
+    /// a synchronous call also poisons the store. An interceptor that hears of a
+    /// waiting write before this function returns cannot do so either.
+    ///
     /// # Continuing the tasks
     ///
     /// The embedder then makes one concurrent export call for each task, in the
@@ -1071,8 +1155,8 @@ impl Instance {
     /// payload type of an end. This does not prove that the image is from this
     /// component, see [`SuspendedImage`]. An error after these checks, such as
     /// a failed allocation or an error of a closure of `host_ends`, can leave
-    /// the instance with a part of the image. The embedder must drop the store
-    /// then.
+    /// the instance with a part of the image. The instance then refuses every
+    /// call, and the embedder must drop the store.
     ///
     /// # Panics
     ///
@@ -1104,6 +1188,9 @@ impl Instance {
         self.check_calls(store, image, &calls)?;
         self.check_host_ends(store, image, &host_ends)?;
 
+        // The closures of the embedder must not enter an instance that has only
+        // a part of the image, and nothing may enter it after a failure.
+        store.concurrent_state_mut()?.suspended.restoring = Some(*self);
         for set in &image.sets {
             let rep = store
                 .concurrent_state_mut()?
@@ -1158,11 +1245,12 @@ impl Instance {
             threads: Vec::new(),
         };
         if restored.tasks.is_empty() {
-            restored.start_transfers(store)
+            restored.start_transfers(store)?;
         } else {
             store.concurrent_state_mut()?.suspended.restored = Some(restored);
-            Ok(())
         }
+        store.concurrent_state_mut()?.suspended.restoring = None;
+        Ok(())
     }
 
     fn instance_count(&self, store: &mut StoreOpaque) -> Result<u32> {
@@ -1319,14 +1407,20 @@ impl Instance {
                 AsyncSlot::Future { ty, rep, state } => (TransmitIndex::Future(*ty), rep, state),
                 AsyncSlot::HostTask { .. } | AsyncSlot::WaitableSet { .. } => continue,
             };
-            ends.insert(
-                TableId::new(*rep),
-                GuestEnd {
-                    place: *place,
-                    ty: ty.into(),
-                    local,
-                },
-            );
+            let end = GuestEnd {
+                place: *place,
+                ty: ty.into(),
+                local,
+            };
+            // The host can give a guest several copies of a `StreamAny` or
+            // `FutureAny`.
+            if let Some(other) = ends.insert(TableId::new(*rep), end) {
+                bail!(
+                    "handles {} and {} name the same end of a stream or future",
+                    other.place.1,
+                    place.1
+                );
+            }
         }
         let mut host = CapturedHostEnds::default();
         let mut host_ends = Vec::new();
@@ -2127,21 +2221,10 @@ impl Instance {
         attach: AttachHostEnd,
     ) -> Result<TableId<TransmitHandle>> {
         let (end, at_rest) = match attach {
-            AttachHostEnd::Produce(create) => {
-                let read = create.into_inner()(store)?;
-                let state = store.concurrent_state_mut()?;
-                let TransmitHandle { common, state: id } = state.get_mut(read)?;
-                let (id, is_free) = (*id, common.handle.is_none() && common.set.is_none());
-                let transmit = state.get_mut(id)?;
-                ensure!(
-                    is_free
-                        && matches!(transmit.write, WriteState::HostReady { .. })
-                        && matches!(transmit.read, ReadState::Open),
-                    "the reader for handle {} is not a new one of the host",
-                    image.end.handle
-                );
-                (read, TransmitLocalState::Read { done: false })
-            }
+            AttachHostEnd::Produce(create) => (
+                create.into_inner()(store)?,
+                TransmitLocalState::Read { done: false },
+            ),
             AttachHostEnd::Consume(accept) => {
                 let (write, read) = self.new_guest_transmit(store, image.ty)?;
                 accept.into_inner()(store, read)?;
@@ -2280,12 +2363,19 @@ pub(super) fn note_read(
 }
 
 /// Fails when restored tasks are left and a call of `func` cannot continue the
-/// next one.
+/// next one, or when the restore of its instance has not finished.
 pub(crate) fn check_export_call(store: &mut StoreOpaque, func: &Func) -> Result<()> {
     if !store.concurrency_support() {
         return Ok(());
     }
     let state = store.concurrent_state_mut_without_forcing_current_thread();
+    ensure!(
+        state
+            .suspended
+            .restoring
+            .is_none_or(|owner| owner.id() != func.instance().id()),
+        "a call cannot start before the restore of the instance has finished"
+    );
     if let Some(restored) = &state.suspended.restored
         && restored.owner.id() == func.instance().id()
         && let Some(next) = restored.next()
@@ -2300,8 +2390,9 @@ pub(crate) fn check_export_call(store: &mut StoreOpaque, func: &Func) -> Result<
     Ok(())
 }
 
-/// Fails when the instance of `func` has restored tasks that do not wait
-/// again yet. A synchronous call would run before them.
+/// Fails when the restore of the instance of `func` has not finished, or its
+/// restored tasks do not wait again yet. A synchronous call would run before
+/// them.
 pub(crate) fn check_sync_call(store: &mut StoreOpaque, func: &Func) -> Result<()> {
     if !store.concurrency_support() {
         return Ok(());
@@ -2309,7 +2400,7 @@ pub(crate) fn check_sync_call(store: &mut StoreOpaque, func: &Func) -> Result<()
     let state = store.concurrent_state_mut_without_forcing_current_thread();
     let suspended = &state.suspended;
     let restored = suspended.restored.as_ref().map(|r| r.owner);
-    let owner = restored.or(suspended.continuing);
+    let owner = restored.or(suspended.continuing).or(suspended.restoring);
     ensure!(
         owner.is_none_or(|owner| owner.id() != func.instance().id()),
         "a synchronous call cannot run before the restored tasks of the instance wait again"
