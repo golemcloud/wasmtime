@@ -1176,8 +1176,9 @@ impl Instance {
     ///
     /// A task with [`TaskImage::returned`] needs its call too. This call has a
     /// task and a task group as every other one, and completes with the error
-    /// [`TaskAlreadyReturned`] when the event loop has continued the tasks. The
-    /// task goes on, and its task group ends when it exits.
+    /// [`TaskAlreadyReturned`] when the event loop has continued all tasks and
+    /// started all of `host_ends` and `calls`. The task goes on, and its task
+    /// group ends when it exits.
     ///
     /// No task runs, and no host call starts, until the last of these calls is
     /// made. The event loop then continues all tasks together: each waits
@@ -2563,17 +2564,20 @@ pub(crate) fn check_sync_call(store: &mut StoreOpaque, func: &Func) -> Result<()
 /// Records that `thread` runs a call of `func` from the host. Returns `true`
 /// when the call continues a restored task instead of a start of the export.
 /// The last of these calls stages the continuation of all restored tasks.
+///
+/// The future of the call holds `unread` until it completes or is dropped.
 pub(crate) fn stage_export_call(
     store: &mut StoreOpaque,
     func: &Func,
     thread: QualifiedThreadId,
+    unread: &Arc<()>,
 ) -> Result<bool> {
     let state = store.concurrent_state_mut()?;
     let seq = state.suspended.take_seq();
     state.get_mut(thread.task)?.common.origin = Some(Origin::Export {
         seq,
         export: func.index,
-        unread: Weak::new(),
+        unread: Arc::downgrade(unread),
     });
     let Some(restored) = &mut state.suspended.restored else {
         return Ok(false);
@@ -2595,21 +2599,10 @@ pub(crate) fn stage_export_call(
     Ok(true)
 }
 
-/// Returns what the future of the export call that created `task` holds until
-/// it completes or is dropped.
-pub(crate) fn track_result(store: &mut StoreOpaque, task: TableId<GuestTask>) -> Result<Arc<()>> {
-    let token = try_new::<Arc<_>>(())?;
-    let task = store.concurrent_state_mut()?.get_mut(task)?;
-    let Some(Origin::Export { unread, .. }) = &mut task.common.origin else {
-        bail_bug!("a task that the host called has no export");
-    };
-    *unread = Arc::downgrade(&token);
-    Ok(token)
-}
-
 impl RestoredTasks {
     /// Makes the thread of each export call the thread of its captured task,
-    /// and then starts the host calls.
+    /// starts the host calls, and then ends the export calls of the tasks that
+    /// had returned.
     fn continue_tasks(mut self, store: &mut dyn VMStore) -> Result<()> {
         let RestoredTasks {
             owner,
@@ -2643,12 +2636,6 @@ impl RestoredTasks {
                 // This is what `task.return` leaves, so another one traps, and
                 // the exit of the task ends it.
                 task.lift_result = None;
-                if let Caller::Host { tx, .. } = &mut task.caller
-                    && let Some(tx) = tx.take()
-                {
-                    // The embedder may have dropped the call.
-                    _ = tx.send(Box::new(TaskAlreadyReturned));
-                }
             }
             store.set_running(thread.thread)?;
             let wait = callback_code::WAIT | (image.set << 4);
@@ -2678,7 +2665,19 @@ impl RestoredTasks {
                 owner.waitable_join(store, index, handle, set)?;
             }
         }
-        store.concurrent_state_mut()?.suspended.continuing = None;
+
+        // The error says that the task goes on, so nothing may fail after it.
+        let state = store.concurrent_state_mut()?;
+        for (image, thread) in self.tasks.iter().zip(&self.threads) {
+            if image.returned
+                && let Caller::Host { tx, .. } = &mut state.get_mut(thread.task)?.caller
+                && let Some(tx) = tx.take()
+            {
+                // The embedder may have dropped the call.
+                _ = tx.send(Box::new(TaskAlreadyReturned));
+            }
+        }
+        state.suspended.continuing = None;
         Ok(())
     }
 

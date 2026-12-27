@@ -3462,6 +3462,7 @@ mod suspended {
     ///   whose handle is at address 4.
     /// * `same(rep, _)` makes one call that borrows the handle twice.
     /// * `twice(rep, _)` makes two calls.
+    /// * `late(rep, _)` returns 7 at once and then makes one call.
     /// * `cancel(rep, id)` waits for host call `id`, cancels a call that borrows
     ///   the handle, drops the handle, and returns the status of the
     ///   cancellation.
@@ -3562,6 +3563,14 @@ mod suspended {
           (i32.load (i32.const 28))))
       (i32.const 0))
 
+    (func (export "late") (param i32 i32) (result i32)
+      (call $return (i32.const 7))
+      (call $wait (call $get (call $init (local.get 0)) (i32.const 24))))
+    (func (export "late-cb") (param i32 i32 i32) (result i32)
+      (call $subtask.drop (local.get 1))
+      (call $set.drop (i32.load (i32.const 12)))
+      (i32.const 0))
+
     (func (export "cancel") (param i32 i32) (result i32)
       (i32.store (i32.const 20)
         (call $subtask (call $get (call $init (local.get 0)) (i32.const 24))))
@@ -3631,6 +3640,8 @@ mod suspended {
     (canon lift (core func $i "same") async (callback (core func $i "wait-cb"))))
   (func (export "twice") (type $f)
     (canon lift (core func $i "twice") async (callback (core func $i "wait-cb"))))
+  (func (export "late") (type $f)
+    (canon lift (core func $i "late") async (callback (core func $i "late-cb"))))
   (func (export "cancel") (type $f)
     (canon lift (core func $i "cancel") async (callback (core func $i "cancel-cb"))))
   (func (export "leave") (type $f)
@@ -3744,6 +3755,76 @@ mod suspended {
 
     fn handles(call: &CallImage) -> Vec<u32> {
         call.lends.iter().map(|lend| lend.handle).collect()
+    }
+
+    #[tokio::test]
+    async fn a_call_of_a_task_that_has_returned_keeps_its_borrow() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        for completed in [false, true] {
+            let agent = waiting_after_return(&component, "late", 7, 0).await?;
+            // The store, the id of its call, and the resource.
+            let mut agents = vec![(agent, 7, 7)];
+            for _generation in 0..2 {
+                let image = agents.last_mut().unwrap().0.capture()?;
+                assert_eq!(returned(&image), [true]);
+                assert_eq!(handles(&image.tasks.calls[0]), [word(&image, 0)]);
+                let rep = agents.last().unwrap().2 + 100;
+                let mut copy = restore_borrows(&component, &image, 100).await?;
+                let call = copy.start("late", 0, 0)?;
+                copy.finish_returned(call).await;
+                copy.settle().await?;
+                assert_eq!(copy.host.ids(), [0]);
+                agents.push((copy, 0, rep));
+            }
+            for (mut agent, id, rep) in agents {
+                if completed {
+                    agent.complete(id, 3).await?;
+                }
+                let drop = agent.start("drop", 0, 0)?;
+                let dropped = agent.host.1.clone();
+                if completed {
+                    agent.finish(drop).await?;
+                    assert_eq!(*dropped.lock().unwrap(), [rep]);
+                    agent.instance.capture_handle_tables(&mut agent.store)?;
+                } else {
+                    let error = format!("{:#}", agent.settle().await.unwrap_err());
+                    assert!(error.contains("while borrowed"), "{error}");
+                    assert!(dropped.lock().unwrap().is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The error would say that the task goes on.
+    #[tokio::test]
+    async fn a_failed_start_does_not_say_that_a_task_has_returned() -> Result<()> {
+        let component = Component::new(&engine()?, BORROWS)?;
+        let mut agent = waiting_after_return(&component, "late", 7, 0).await?;
+        let image = agent.capture()?;
+        let mut agent = Agent::without_tasks(&component, &image).await?;
+        let host = agent.host.clone();
+        let call = image.tasks.calls[0].reissue_concurrent(
+            &mut agent.store,
+            |_| bail!("no such call"),
+            move |_: &Accessor<()>| Box::pin(host.call(0)),
+        );
+        agent.restore_tasks(&image, vec![call])?;
+        let Running(f, call) = agent.start("late", 0, 0)?;
+        let error = agent.settle().await.unwrap_err().to_string();
+        assert!(error.contains("no such call"), "{error}");
+        let result = agent
+            .store
+            .run_concurrent(async |accessor| {
+                tokio::select! {
+                    biased;
+                    result = f.finish_call_concurrent(accessor, call) => Some(result),
+                    () = tokio::task::yield_now() => None,
+                }
+            })
+            .await?;
+        assert!(result.is_none());
+        Ok(())
     }
 
     #[tokio::test]

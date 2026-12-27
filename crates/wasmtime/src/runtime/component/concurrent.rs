@@ -7314,6 +7314,9 @@ pub(crate) struct PreparedCall<R> {
     /// The `oneshot::Receiver` to which the result of the call will be
     /// delivered when it is available.
     rx: oneshot::Receiver<LiftedResult>,
+    /// See `Origin::Export`.
+    #[cfg(feature = "snapshot")]
+    unread: Arc<()>,
     _phantom: PhantomData<R>,
 }
 
@@ -7392,6 +7395,8 @@ pub(crate) fn prepare_call<T, R>(
     }
     #[cfg(feature = "snapshot")]
     snapshot::suspended::check_export_call(store.0, &handle)?;
+    #[cfg(feature = "snapshot")]
+    let unread = try_new::<Arc<_>>(())?;
 
     let (options, _flags, ty, raw_options) = handle.abi_info(store.0);
 
@@ -7453,6 +7458,8 @@ pub(crate) fn prepare_call<T, R>(
         thread,
         param_count,
         rx,
+        #[cfg(feature = "snapshot")]
+        unread,
         _phantom: PhantomData,
     })
 }
@@ -7482,10 +7489,18 @@ impl<R> StagedCall<R> {
             thread,
             param_count,
             rx,
+            #[cfg(feature = "snapshot")]
+            unread,
             ..
         } = prepared;
 
-        stage_call0(store.as_context_mut(), handle, thread, param_count)?;
+        #[cfg(feature = "snapshot")]
+        let continues = snapshot::suspended::stage_export_call(store.0, &handle, thread, &unread)?;
+        #[cfg(not(feature = "snapshot"))]
+        let continues = false;
+        if !continues {
+            stage_call0(store.as_context_mut(), handle, thread, param_count)?;
+        }
 
         Ok(StagedCall {
             store: store.0.id(),
@@ -7493,7 +7508,7 @@ impl<R> StagedCall<R> {
             _marker: PhantomData,
             group: store.0.concurrent_state_mut()?.get_mut(thread.task)?.group,
             #[cfg(feature = "snapshot")]
-            _unread: snapshot::suspended::track_result(store.0, thread.task)?,
+            _unread: unread,
         })
     }
 }
@@ -7528,10 +7543,6 @@ fn stage_call0<T: 'static>(
     guest_thread: QualifiedThreadId,
     param_count: usize,
 ) -> Result<()> {
-    #[cfg(feature = "snapshot")]
-    if snapshot::suspended::stage_export_call(store.0, &handle, guest_thread)? {
-        return Ok(());
-    }
     let (_options, _, _ty, raw_options) = handle.abi_info(store.0);
     let is_concurrent = raw_options.async_;
     let callback = raw_options.callback;
