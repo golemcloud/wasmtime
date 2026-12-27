@@ -1377,8 +1377,8 @@ mod suspended {
     };
     use wasmtime::snapshot::{
         CallImage, HandleSlot, HandleTablesImage, HostEnd, HostEndState, LendImage, ReissuedCall,
-        StreamReadImage, StreamWriteImage, SuspendedImage, SuspendedLocals, TransmitType,
-        WaitableSetImage,
+        StreamReadImage, StreamWriteImage, SuspendedImage, SuspendedLocals, TaskAlreadyReturned,
+        TransmitType, WaitableSetImage,
     };
     use wasmtime::{
         AsContextMut, Config, Engine, MemoryKind, ResourceLimiter, Result, Store, StoreContextMut,
@@ -1392,7 +1392,9 @@ mod suspended {
     ///   results as decimal digits in the order of completion. `run-too` is the
     ///   same core function.
     /// * `hold(id, n)` is `run` with backpressure until its first event.
-    /// * `early(id, _)` returns 7 at once and then waits for host call `id`.
+    /// * `early(id, m)` returns 7 at once and then waits for host call `id`. Then
+    ///   it exits (`m` = 0), returns again (`m` = 1), cancels itself (`m` = 2),
+    ///   or waits for host call `id + 1` and exits (`m` = 3).
     /// * `park(id, m)` waits for host call `id` and leaves host call `id + 1`
     ///   in a set that no task waits on (`m` = 1), in none (`m` = 0), or
     ///   cancelled (`m` = 2).
@@ -1431,6 +1433,7 @@ mod suspended {
   (core func $open-future (canon lower (func $open-future)))
   (core func $mark (canon lower (func $mark)))
   (core func $return (canon task.return (result u32)))
+  (core func $cancel (canon task.cancel))
   (core func $set.new (canon waitable-set.new))
   (core func $set.drop (canon waitable-set.drop))
   (core func $join (canon waitable.join))
@@ -1458,6 +1461,7 @@ mod suspended {
     (import "" "open-future" (func $open-future (result i32)))
     (import "" "mark" (func $mark (param i32) (result i32)))
     (import "" "return" (func $return (param i32)))
+    (import "" "cancel" (func $cancel))
     (import "" "set.new" (func $set.new (result i32)))
     (import "" "set.drop" (func $set.drop (param i32)))
     (import "" "join" (func $join (param i32 i32)))
@@ -1479,7 +1483,8 @@ mod suspended {
     ;; Addresses: 256 is the writable end of the stream of `reader` or `sleep`,
     ;; 260 the buffer of `reader`, 264 the buffer of `writer`, 512 + 4 * h the address of the
     ;; result of subtask h. Task blocks start at 1024: the set, the number of
-    ;; open calls, the digits so far, and the results from offset 16.
+    ;; open calls, the digits so far, and the results from offset 16. `early` has
+    ;; its parameters at 48 and 52.
     (global $next (mut i32) (i32.const 1024))
 
     ;; Turns the status of a call into its subtask handle.
@@ -1548,11 +1553,30 @@ mod suspended {
       (call $backpressure.dec)
       (call $run-cb (local.get 0) (local.get 1) (local.get 2)))
 
-    (func (export "early") (param $id i32) (param i32) (result i32)
+    (func (export "early") (param $id i32) (param $mode i32) (result i32)
+      (local $wait i32)
       (call $return (i32.const 7))
-      (call $start (local.get $id) (i32.const 1)))
+      (local.set $wait (call $start (local.get $id) (i32.const 1)))
+      (i32.store offset=48 (call $context.get) (local.get $id))
+      (i32.store offset=52 (call $context.get) (local.get $mode))
+      (local.get $wait))
     (func (export "early-cb") (param i32 i32 i32) (result i32)
+      (local $block i32) (local $mode i32)
+      (local.set $block (call $context.get))
       (drop (call $take (local.get 0) (local.get 1) (local.get 2)))
+      (local.set $mode (i32.load offset=52 (local.get $block)))
+      (i32.store offset=52 (local.get $block) (i32.const 0))
+      (if (i32.eq (local.get $mode) (i32.const 1)) (then (call $return (i32.const 8))))
+      (if (i32.eq (local.get $mode) (i32.const 2)) (then (call $cancel)))
+      (if (i32.eq (local.get $mode) (i32.const 3))
+        (then
+          (call $join
+            (call $call
+              (i32.add (i32.load offset=48 (local.get $block)) (i32.const 1))
+              (i32.add (local.get $block) (i32.const 16)))
+            (i32.load (local.get $block)))
+          (return (call $wait (i32.load (local.get $block))))))
+      (call $set.drop (i32.load (local.get $block)))
       (i32.const 0))
 
     (func (export "park") (param $id i32) (param $mode i32) (result i32)
@@ -1678,6 +1702,7 @@ mod suspended {
     (export "open-future" (func $open-future))
     (export "mark" (func $mark))
     (export "return" (func $return))
+    (export "cancel" (func $cancel))
     (export "set.new" (func $set.new))
     (export "set.drop" (func $set.drop))
     (export "join" (func $join))
@@ -2957,7 +2982,7 @@ mod suspended {
     async fn state_that_an_image_would_lose_is_refused() -> Result<()> {
         let component = Component::new(&engine()?, GUEST)?;
         for (export, expected) in [
-            ("early", "has returned its result"),
+            ("early", "has not taken the result"),
             ("block", "do_not_enter"),
             ("stream", "is in the host"),
             ("future", "is in the host"),
@@ -2971,6 +2996,459 @@ mod suspended {
             agent.complete(50, 6).await?;
             let result = agent.finish(call).await?;
             assert_eq!(result, if export == "early" { 7 } else { 6 }, "{export}");
+        }
+        Ok(())
+    }
+
+    fn returned(image: &Image) -> Vec<bool> {
+        image.tasks.tasks.iter().map(|task| task.returned).collect()
+    }
+
+    impl Agent {
+        /// Checks that `call` completes and says that its task had returned.
+        async fn finish_returned(&mut self, call: Running) {
+            let error = self.finish(call).await.unwrap_err();
+            assert!(error.is::<TaskAlreadyReturned>(), "{error:?}");
+        }
+    }
+
+    /// Takes the result of a call whose task goes on until it waits.
+    async fn waiting_after_return(
+        component: &Component,
+        name: &str,
+        id: u32,
+        n: u32,
+    ) -> Result<Agent> {
+        let mut agent = Agent::new(component).await?;
+        let call = agent.start(name, id, n)?;
+        assert_eq!(agent.finish(call).await?, 7);
+        agent.settle().await?;
+        Ok(agent)
+    }
+
+    #[tokio::test]
+    async fn a_task_that_has_returned_goes_on() -> Result<()> {
+        let component = Component::new(&engine()?, GUEST)?;
+        let mut agent = waiting_after_return(&component, "early", 50, 3).await?;
+        let image = agent.capture()?;
+        assert_eq!(returned(&image), [true]);
+
+        let mut copy = Agent::restore(&component, &image, &[50]).await?;
+        let call = copy.start("early", 0, 0)?;
+        copy.finish_returned(call).await;
+        copy.settle().await?;
+        assert_eq!(copy.host.ids(), [50]);
+        let again = copy.capture()?;
+        assert_eq!(again.tasks, image.tasks);
+        assert_eq!(again.handles, image.handles);
+        // The task makes its next host call, and is captured with that.
+        copy.complete(50, 0).await?;
+        assert_eq!(copy.host.ids(), [50, 51]);
+        let next = copy.capture()?;
+        assert_eq!(returned(&next), [true]);
+
+        let mut last = Agent::restore(&component, &next, &[51]).await?;
+        let call = last.start("early", 0, 0)?;
+        last.finish_returned(call).await;
+        for mut agent in [agent, copy, last] {
+            if agent.host.ids() == [50] {
+                agent.complete(50, 0).await?;
+            }
+            agent.settle().await?;
+            assert!(!agent.is_idle());
+            agent.host.complete(51, 0);
+            // A drain waits for the task to exit.
+            agent.store.run_concurrent_and_drain(async |_| {}).await?;
+            assert!(agent.is_idle());
+        }
+        Ok(())
+    }
+
+    /// `hold` has backpressure, which must hold back the new call only.
+    #[tokio::test]
+    async fn only_some_tasks_have_returned() -> Result<()> {
+        let component = Component::new(&engine()?, GUEST)?;
+        for other in ["run", "hold"] {
+            for early_first in [true, false] {
+                let what = format!("{other} {early_first}");
+                let mut agent = waiting_after_return(&component, "early", 50, 0).await?;
+                // Another export can start while the task goes on.
+                agent.start(other, 1, 1)?;
+                agent.settle().await?;
+                let (image, order) = if early_first {
+                    (agent.capture()?, ["early", other])
+                } else {
+                    (agent.capture_reversed()?, [other, "early"])
+                };
+                assert_eq!(returned(&image), [early_first, !early_first], "{what}");
+
+                let mut agent = Agent::restore(&component, &image, &[50, 10]).await?;
+                let mut calls = HashMap::new();
+                for name in order {
+                    calls.insert(name, agent.start(name, 0, 0)?);
+                }
+                let new = agent.start("run", 3, 1)?;
+                agent.finish_returned(calls.remove("early").unwrap()).await;
+                agent.settle().await?;
+                let mut ids = agent.host.ids();
+                ids.sort();
+                let expected: &[u32] = if other == "run" {
+                    &[10, 30, 50]
+                } else {
+                    &[10, 50]
+                };
+                assert_eq!(ids, expected, "{what}");
+                agent.complete(10, 4).await?;
+                assert_eq!(agent.finish(calls.remove(other).unwrap()).await?, 4);
+                agent.settle().await?;
+                agent.complete(30, 5).await?;
+                assert_eq!(agent.finish(new).await?, 5, "{what}");
+                assert!(!agent.is_idle(), "{what}");
+                agent.complete(50, 0).await?;
+                assert!(agent.is_idle(), "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_result_that_the_embedder_has_not_taken_is_refused() -> Result<()> {
+        let component = Component::new(&engine()?, GUEST)?;
+        for dropped in [false, true] {
+            let mut agent = Agent::new(&component).await?;
+            let call = agent.start("early", 50, 0)?;
+            agent.settle().await?;
+            assert!(agent.refusal().contains("has not taken the result"));
+            if dropped {
+                drop(call);
+            } else {
+                assert_eq!(agent.finish(call).await?, 7);
+            }
+            let image = agent.capture()?;
+
+            // The same holds for the error after a restore.
+            let mut agent = Agent::restore(&component, &image, &[50]).await?;
+            let call = agent.start("early", 0, 0)?;
+            agent.settle().await?;
+            assert!(agent.refusal().contains("has not taken the result"));
+            if dropped {
+                drop(call);
+            } else {
+                agent.finish_returned(call).await;
+            }
+            assert_eq!(agent.capture()?.tasks, image.tasks);
+            agent.complete(50, 0).await?;
+            assert!(agent.is_idle());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restored_task_cannot_return_again() -> Result<()> {
+        let component = Component::new(&engine()?, GUEST)?;
+        for (mode, trap) in [
+            (1, Trap::TaskCancelOrReturnTwice),
+            (2, Trap::TaskCancelNotCancelled),
+        ] {
+            let mut agent = waiting_after_return(&component, "early", 50, mode).await?;
+            let image = agent.capture()?;
+            let mut copy = Agent::restore(&component, &image, &[50]).await?;
+            let call = copy.start("early", 0, 0)?;
+            copy.finish_returned(call).await;
+            for mut agent in [agent, copy] {
+                agent.settle().await?;
+                let error = agent.complete(50, 0).await.unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&trap));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_call_continues_a_task_that_has_returned() -> Result<()> {
+        let component = Component::new(&engine()?, GUEST)?;
+        let mut agent = waiting_after_return(&component, "early", 50, 0).await?;
+        let image = agent.capture()?;
+        for kind in ["spawned", "dropped", "async", "untyped", "untyped async"] {
+            let mut agent = Agent::restore(&component, &image, &[50]).await?;
+            let f: Export = agent.instance.get_typed_func(&mut agent.store, "early")?;
+            let args = [Val::U32(0), Val::U32(0)];
+            let mut results = [Val::U32(0)];
+            let result = match kind {
+                "spawned" => {
+                    let (tx, rx) = oneshot::channel();
+                    agent.store.spawn(async move |accessor: &Accessor<()>| {
+                        let result = f.call_concurrent(accessor, (0, 0)).await;
+                        _ = tx.send(result.map(drop));
+                        Ok(())
+                    })?;
+                    agent.settle().await?;
+                    Some(rx.await?)
+                }
+                "dropped" => {
+                    drop(agent.start("early", 0, 0)?);
+                    None
+                }
+                "async" => Some(f.call_async(&mut agent.store, (0, 0)).await.map(drop)),
+                "untyped" => Some(
+                    agent
+                        .store
+                        .run_concurrent(async |accessor| {
+                            f.func()
+                                .call_concurrent(accessor, &args, &mut results)
+                                .await
+                        })
+                        .await?,
+                ),
+                _ => Some(
+                    f.func()
+                        .call_async(&mut agent.store, &args, &mut results)
+                        .await,
+                ),
+            };
+            if let Some(result) = result {
+                let error = result.expect_err(kind);
+                assert!(error.is::<TaskAlreadyReturned>(), "{kind}: {error:?}");
+            }
+            agent.settle().await?;
+            assert_eq!(agent.host.ids(), [50], "{kind}");
+            assert_eq!(agent.capture()?.tasks, image.tasks, "{kind}");
+            agent.complete(50, 0).await?;
+            assert!(agent.is_idle(), "{kind}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "task-group-hook")]
+    #[tokio::test]
+    async fn the_task_group_of_a_task_that_has_returned_ends_with_it() -> Result<()> {
+        struct Finished(Arc<Mutex<Vec<TaskGroupId>>>);
+
+        impl wasmtime::component::TaskGroupHook for Finished {
+            fn handle_start(&mut self, _: TaskGroupId) -> Result<()> {
+                Ok(())
+            }
+            fn handle_enter(&mut self, _: TaskGroupId) -> Result<()> {
+                Ok(())
+            }
+            fn handle_exit(&mut self, _: TaskGroupId) -> Result<()> {
+                Ok(())
+            }
+            fn handle_finish(&mut self, id: TaskGroupId) -> Result<()> {
+                self.0.lock().unwrap().push(id);
+                Ok(())
+            }
+        }
+
+        let component = Component::new(&engine()?, GUEST)?;
+        let mut agent = waiting_after_return(&component, "early", 50, 0).await?;
+        let image = agent.capture()?;
+        let mut agent = Agent::restore(&component, &image, &[50]).await?;
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        agent.store.task_group_hook(Finished(finished.clone()));
+        let call = agent.start("early", 0, 0)?;
+        let group = call.1.group();
+        agent.finish_returned(call).await;
+        agent.settle().await?;
+        assert_eq!(*finished.lock().unwrap(), []);
+        agent.complete(50, 0).await?;
+        assert_eq!(*finished.lock().unwrap(), [group]);
+        Ok(())
+    }
+
+    /// The exports return at once and go on. Only one runs in a store.
+    ///
+    /// * `body(id, m)` returns a stream and writes the bytes 1 to 3 into it, at
+    ///   once (`m` = 0) or after host call `id` (`m` = 1).
+    /// * `later(id, _)` returns 7, waits for the value of future `id`, and then
+    ///   for the host call that has the value as its number.
+    const RETURNED: &str = r#"
+(component
+  (type $bytes (stream u8))
+  (type $value (future u32))
+  (import "call" (func $call async (param "id" u32) (result u32)))
+  (import "value" (func $value-of (param "id" u32) (result $value)))
+  (core module $memory (memory (export "mem") 1))
+  (core instance $memory (instantiate $memory))
+  (core func $call (canon lower (func $call) async (memory (core memory $memory "mem"))))
+  (core func $value-of (canon lower (func $value-of)))
+  (core func $return (canon task.return (result u32)))
+  (core func $return-body (canon task.return (result $bytes)))
+  (core func $set.new (canon waitable-set.new))
+  (core func $set.drop (canon waitable-set.drop))
+  (core func $join (canon waitable.join))
+  (core func $subtask.drop (canon subtask.drop))
+  (core func $s.new (canon stream.new $bytes))
+  (core func $s.write (canon stream.write $bytes async (memory (core memory $memory "mem"))))
+  (core func $s.drop-w (canon stream.drop-writable $bytes))
+  (core func $f.read (canon future.read $value async (memory (core memory $memory "mem"))))
+  (core func $f.drop-r (canon future.drop-readable $value))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "call" (func $call (param i32 i32) (result i32)))
+    (import "" "value" (func $value (param i32) (result i32)))
+    (import "" "return" (func $return (param i32)))
+    (import "" "return-body" (func $return-body (param i32)))
+    (import "" "set.new" (func $set.new (result i32)))
+    (import "" "set.drop" (func $set.drop (param i32)))
+    (import "" "join" (func $join (param i32 i32)))
+    (import "" "subtask.drop" (func $subtask.drop (param i32)))
+    (import "" "s.new" (func $s.new (result i64)))
+    (import "" "s.write" (func $s.write (param i32 i32 i32) (result i32)))
+    (import "" "s.drop-w" (func $s.drop-w (param i32)))
+    (import "" "f.read" (func $f.read (param i32 i32) (result i32)))
+    (import "" "f.drop-r" (func $f.drop-r (param i32)))
+
+    ;; Addresses: 0 is the waitable set, 4 the writable end, 16 the result of a
+    ;; host call, 24 the value of the future, and 32 has the bytes to write.
+    (func $wait (result i32)
+      (i32.or (i32.shl (i32.load (i32.const 0)) (i32.const 4)) (i32.const 2)))
+    (func $wait-call (param $id i32) (result i32)
+      (local $status i32)
+      (local.set $status (call $call (local.get $id) (i32.const 16)))
+      (if (i32.ne (i32.and (local.get $status) (i32.const 15)) (i32.const 1))
+        (then unreachable))
+      (call $join (i32.shr_u (local.get $status) (i32.const 4)) (i32.load (i32.const 0)))
+      (call $wait))
+    (func $exit (result i32)
+      (call $set.drop (i32.load (i32.const 0)))
+      (i32.const 0))
+    (func $blocked (param $end i32) (param $code i32) (result i32)
+      (if (i32.ne (local.get $code) (i32.const -1)) (then unreachable))
+      (call $join (local.get $end) (i32.load (i32.const 0)))
+      (call $wait))
+    (func $write (result i32)
+      (call $blocked
+        (i32.load (i32.const 4))
+        (call $s.write (i32.load (i32.const 4)) (i32.const 32) (i32.const 3))))
+
+    (func (export "body") (param $id i32) (param $after-call i32) (result i32)
+      (local $ends i64)
+      (local.set $ends (call $s.new))
+      (i32.store (i32.const 0) (call $set.new))
+      (i32.store (i32.const 4)
+        (i32.wrap_i64 (i64.shr_u (local.get $ends) (i64.const 32))))
+      (i32.store (i32.const 32) (i32.const 0x030201))
+      (call $return-body (i32.wrap_i64 (local.get $ends)))
+      (if (local.get $after-call)
+        (then (return (call $wait-call (local.get $id)))))
+      (call $write))
+    (func (export "body-cb") (param $event i32) (param $h i32) (param $code i32) (result i32)
+      (if (i32.eq (local.get $event) (i32.const 1))
+        (then
+          (call $subtask.drop (local.get $h))
+          (return (call $write))))
+      (if (i32.or
+            (i32.ne (local.get $event) (i32.const 3))
+            (i32.ne (local.get $code) (i32.const 48)))
+        (then unreachable))
+      (call $s.drop-w (local.get $h))
+      (call $exit))
+
+    (func (export "later") (param $id i32) (param i32) (result i32)
+      (local $f i32)
+      (call $return (i32.const 7))
+      (i32.store (i32.const 0) (call $set.new))
+      (local.set $f (call $value (local.get $id)))
+      (call $blocked (local.get $f) (call $f.read (local.get $f) (i32.const 24))))
+    (func (export "later-cb") (param $event i32) (param $h i32) (param i32) (result i32)
+      (if (i32.eq (local.get $event) (i32.const 1))
+        (then
+          (call $subtask.drop (local.get $h))
+          (return (call $exit))))
+      (call $f.drop-r (local.get $h))
+      (call $wait-call (i32.load (i32.const 24)))))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "mem" (memory $memory "mem"))
+    (export "call" (func $call))
+    (export "value" (func $value-of))
+    (export "return" (func $return))
+    (export "return-body" (func $return-body))
+    (export "set.new" (func $set.new))
+    (export "set.drop" (func $set.drop))
+    (export "join" (func $join))
+    (export "subtask.drop" (func $subtask.drop))
+    (export "s.new" (func $s.new))
+    (export "s.write" (func $s.write))
+    (export "s.drop-w" (func $s.drop-w))
+    (export "f.read" (func $f.read))
+    (export "f.drop-r" (func $f.drop-r))))))
+  (func (export "body") async (param "id" u32) (param "n" u32) (result $bytes)
+    (canon lift (core func $i "body") async (callback (core func $i "body-cb"))))
+  (func (export "later") async (param "id" u32) (param "n" u32) (result u32)
+    (canon lift (core func $i "later") async (callback (core func $i "later-cb")))))
+"#;
+
+    /// Calls `body` and returns the stream or the error that it gives.
+    async fn body(agent: &mut Agent, id: u32, n: u32) -> Result<StreamReader<u8>> {
+        let f = agent
+            .instance
+            .get_typed_func::<(u32, u32), (StreamReader<u8>,)>(&mut agent.store, "body")?;
+        let run = agent
+            .store
+            .run_concurrent(async |accessor| f.call_concurrent(accessor, (id, n)).await);
+        Ok(run.await??.0)
+    }
+
+    #[tokio::test]
+    async fn a_task_writes_the_stream_that_it_has_returned() -> Result<()> {
+        let component = Component::new(&engine()?, RETURNED)?;
+        // From 50 the host intercepts the writes.
+        for id in [1, 51] {
+            for after_call in [0, 1] {
+                let mut agent = Agent::new(&component).await?;
+                let reader = body(&mut agent, id, after_call).await?;
+                let ends = agent.host.2.clone();
+                ends.sink(agent.store.as_context_mut(), id, reader)?;
+                agent.settle().await?;
+                let image = agent.capture()?;
+                assert_eq!(returned(&image), [true]);
+                assert_eq!(image.locals.host_ends, [Some(id.into())]);
+                let HostEndState::Writable { pending } = image.tasks.host_ends[0].state else {
+                    bail!("not a writable end");
+                };
+                assert_eq!(pending.is_some(), after_call == 0);
+
+                let calls = if after_call == 1 { vec![id] } else { vec![] };
+                let mut copy = Agent::restore(&component, &image, &calls).await?;
+                let error = body(&mut copy, 0, 0).await.err().unwrap();
+                assert!(error.is::<TaskAlreadyReturned>(), "{error:?}");
+                copy.settle().await?;
+                assert_eq!(copy.capture()?.tasks, image.tasks);
+                for mut agent in [agent, copy] {
+                    if after_call == 1 {
+                        agent.complete(id, 0).await?;
+                    }
+                    let ends = agent.host.2.clone();
+                    assert_eq!(ends.written(), []);
+                    ends.open(id);
+                    agent.settle().await?;
+                    assert_eq!(ends.written(), [(id, 1), (id, 2), (id, 3)]);
+                    assert!(agent.is_idle());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_task_that_has_returned_waits_for_a_future() -> Result<()> {
+        let component = Component::new(&engine()?, RETURNED)?;
+        let mut agent = waiting_after_return(&component, "later", 1, 0).await?;
+        let image = agent.capture()?;
+        assert_eq!(returned(&image), [true]);
+        assert_eq!(image.locals.host_ends, [Some(1)]);
+        let mut copy = Agent::restore(&component, &image, &[]).await?;
+        let call = copy.start("later", 0, 0)?;
+        copy.finish_returned(call).await;
+        copy.settle().await?;
+        assert_eq!(copy.capture()?.tasks, image.tasks);
+        for mut agent in [agent, copy] {
+            agent.host.2.resolve(1, 33);
+            agent.settle().await?;
+            assert_eq!(agent.host.ids(), [33]);
+            agent.complete(33, 0).await?;
+            assert!(agent.is_idle());
         }
         Ok(())
     }

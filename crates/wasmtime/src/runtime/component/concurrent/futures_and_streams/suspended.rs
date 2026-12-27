@@ -14,6 +14,12 @@
 //! It lets each act as if its export had just returned `WAIT` again, and then
 //! starts the embedder's replacements of the host calls.
 //!
+//! A task can return its result with `task.return` and go on, for example to
+//! write the items of a stream that it has returned. The result went to the
+//! embedder before the capture, so the image only says that there was one. The
+//! export call that continues such a task cannot give it again, and completes
+//! with [`TaskAlreadyReturned`].
+//!
 //! Streams with both ends in the guest are carried because the bindings of
 //! common guests need them, even when their WIT has no stream. With its feature
 //! `inter-task-wakeup`, `wit-bindgen` for Rust gives each task that sleeps a
@@ -43,6 +49,7 @@ use crate::component::{Accessor, ComponentNamedList, Func, FutureReader, StreamR
 use crate::store::StoreId;
 use crate::vm::component::{AsyncSlot, CallContext, RESERVED_REP, TypedResourceIndex};
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Weak;
 use wasmtime_environ::NUM_COMPONENT_CONTEXT_SLOTS;
 use wasmtime_environ::component::{
     CanonicalOptions, CanonicalOptionsDataModel, Export, ExportIndex, TypeFuncIndex,
@@ -123,7 +130,30 @@ pub struct TaskImage {
     pub thread: u32,
     /// The guest handle of the waitable set that the task waits on.
     pub set: u32,
+    /// Whether the task has already returned its result, which the embedder
+    /// got from the captured store. The call that continues the task completes
+    /// with [`TaskAlreadyReturned`].
+    pub returned: bool,
 }
+
+/// The error of an export call that continues a task which had returned its
+/// result before the capture, see [`TaskImage::returned`].
+///
+/// This is not a failure of the task, which goes on running, and does not
+/// poison the store. The embedder recognizes it with
+/// [`Error::is`](crate::Error::is) or
+/// [`Error::downcast_ref`](crate::Error::downcast_ref) and takes the result
+/// from its own records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskAlreadyReturned;
+
+impl core::fmt::Display for TaskAlreadyReturned {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the restored task had returned its result before the capture")
+    }
+}
+
+impl core::error::Error for TaskAlreadyReturned {}
 
 /// A waitable set without undelivered events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,13 +345,16 @@ impl HostEndState {
 /// The store reuses the ids of tasks and threads, so an id does not tell
 /// whether a task still is the one that made a call. The number of its export
 /// call does.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Origin {
     /// The host called this export.
     Export {
         /// The number of the call in its store.
         seq: u64,
         export: ExportIndex,
+        /// Alive while the embedder has neither taken the result from the
+        /// future of the call nor dropped that future.
+        unread: Weak<()>,
     },
     /// The guest made this async-lowered host call.
     HostCall(CallSite),
@@ -893,6 +926,13 @@ impl Instance {
     /// [`SuspendedLocals`] is for the embedder that captures. If it ignores a
     /// context of a task in there, the image loses it.
     ///
+    /// # Tasks that have returned
+    ///
+    /// A task can go on after it has returned its result. The image holds the
+    /// task and says so in [`TaskImage::returned`], but it does not hold the
+    /// result. The embedder must keep that itself if it needs it after the
+    /// restore.
+    ///
     /// # Errors
     ///
     /// Fails without changing anything when the image would lose state:
@@ -902,7 +942,9 @@ impl Instance {
     ///   of a stream or future of this one. One whose instantiation has failed
     ///   does not count;
     /// * a task waits on a native stack, was called by a guest, runs in more
-    ///   than one thread, or has already returned its result;
+    ///   than one thread;
+    /// * a waiting task has returned its result, but the embedder has neither
+    ///   taken it from the future of the call nor dropped that future;
     /// * two tasks wait on the same waitable set;
     /// * an event has not been delivered to the guest yet;
     /// * a handle is borrowed, or is a guest subtask or an error context;
@@ -1131,6 +1173,11 @@ impl Instance {
     /// order of [`SuspendedImage::tasks`]. The call ignores its parameters, does
     /// not start the export again, and completes with the result of the captured
     /// task.
+    ///
+    /// A task with [`TaskImage::returned`] needs its call too. This call has a
+    /// task and a task group as every other one, and completes with the error
+    /// [`TaskAlreadyReturned`] when the event loop has continued the tasks. The
+    /// task goes on, and its task group ends when it exits.
     ///
     /// No task runs, and no host call starts, until the last of these calls is
     /// made. The event loop then continues all tasks together: each waits
@@ -1395,8 +1442,9 @@ impl Instance {
             matches!(
                 caller,
                 Caller::Host {
-                    // The embedder's receivers of the result. The call that
-                    // continues the task has its own.
+                    // The embedder's receiver of the result. It is gone when
+                    // the task has returned. Else the call that continues the
+                    // task has its own.
                     tx: _,
                     host_future_present: _,
                     caller: None
@@ -1404,10 +1452,7 @@ impl Instance {
             ),
             "a running task was not called by the top-level host"
         );
-        ensure!(
-            lift_result.is_some() && result.is_none(),
-            "a task that has returned its result still runs"
-        );
+        let returned = lift_result.is_none();
         // The host has no handle of a task that it called, so nothing consumes
         // the event which says that backpressure delayed the start.
         let no_event = matches!(
@@ -1418,6 +1463,8 @@ impl Instance {
         );
         ensure!(
             no_event
+                // Only the caller in a guest gets its result from here.
+                && result.is_none()
                 && common_set.is_none()
                 && handle.is_none()
                 && lower_params.is_none()
@@ -1436,9 +1483,19 @@ impl Instance {
             *instance == self.runtime_instance(RuntimeComponentInstanceIndex::from_u32(place.0)),
             "a task waits on a set of another instance"
         );
-        let Some(Origin::Export { seq, export }) = *origin else {
+        let Some(Origin::Export {
+            seq,
+            export,
+            unread,
+        }) = origin
+        else {
             bail_bug!("a task that the host called has no export");
         };
+        let (seq, export) = (*seq, *export);
+        ensure!(
+            !returned || unread.strong_count() == 0,
+            "the embedder has not taken the result of a task that has returned"
+        );
 
         let GuestThread {
             context,
@@ -1464,6 +1521,7 @@ impl Instance {
             context: *context,
             thread: index,
             set: place.1,
+            returned,
         };
         let WaitableSet {
             ready,
@@ -1531,7 +1589,7 @@ impl Instance {
                 (transmit.write_handle, transmit.read_handle)
             };
             let read_end = state.get_mut(read)?;
-            let read_origin = read_end.common.origin;
+            let read_origin = read_end.common.origin.clone();
             match (ends.get(&write), ends.get(&read)) {
                 (Some(writer), Some(reader)) => {
                     // The writable end captures both.
@@ -2515,6 +2573,7 @@ pub(crate) fn stage_export_call(
     state.get_mut(thread.task)?.common.origin = Some(Origin::Export {
         seq,
         export: func.index,
+        unread: Weak::new(),
     });
     let Some(restored) = &mut state.suspended.restored else {
         return Ok(false);
@@ -2534,6 +2593,18 @@ pub(crate) fn stage_export_call(
         store.queue_task(move |store| restored.continue_tasks(store))?;
     }
     Ok(true)
+}
+
+/// Returns what the future of the export call that created `task` holds until
+/// it completes or is dropped.
+pub(crate) fn track_result(store: &mut StoreOpaque, task: TableId<GuestTask>) -> Result<Arc<()>> {
+    let token = try_new::<Arc<_>>(())?;
+    let task = store.concurrent_state_mut()?.get_mut(task)?;
+    let Some(Origin::Export { unread, .. }) = &mut task.common.origin else {
+        bail_bug!("a task that the host called has no export");
+    };
+    *unread = Arc::downgrade(&token);
+    Ok(token)
 }
 
 impl RestoredTasks {
@@ -2566,7 +2637,19 @@ impl RestoredTasks {
             }
             let state = store.concurrent_state_mut()?;
             state.get_mut(thread.thread)?.context = image.context;
-            state.get_mut(thread.task)?.embedder_context = context;
+            let task = state.get_mut(thread.task)?;
+            task.embedder_context = context;
+            if image.returned {
+                // This is what `task.return` leaves, so another one traps, and
+                // the exit of the task ends it.
+                task.lift_result = None;
+                if let Caller::Host { tx, .. } = &mut task.caller
+                    && let Some(tx) = tx.take()
+                {
+                    // The embedder may have dropped the call.
+                    _ = tx.send(Box::new(TaskAlreadyReturned));
+                }
+            }
             store.set_running(thread.thread)?;
             let wait = callback_code::WAIT | (image.set << 4);
             owner.handle_callback_code(store, *thread, index, wait)?;
@@ -3013,6 +3096,7 @@ mod tests {
             context: Default::default(),
             thread: 1,
             set: 1,
+            returned: false,
         };
         let image = SuspendedImage {
             tasks: vec![task(0), task(1)],

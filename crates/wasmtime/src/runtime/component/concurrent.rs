@@ -7462,6 +7462,8 @@ pub(crate) struct StagedCall<R> {
     rx: oneshot::Receiver<LiftedResult>,
     _marker: PhantomData<fn() -> R>,
     group: TaskGroupId,
+    #[cfg(feature = "snapshot")]
+    _unread: Arc<()>,
 }
 
 impl<R> StagedCall<R> {
@@ -7490,6 +7492,8 @@ impl<R> StagedCall<R> {
             rx,
             _marker: PhantomData,
             group: store.0.concurrent_state_mut()?.get_mut(thread.task)?.group,
+            #[cfg(feature = "snapshot")]
+            _unread: snapshot::suspended::track_result(store.0, thread.task)?,
         })
     }
 }
@@ -7505,6 +7509,10 @@ where
         Pin::new(&mut self.rx).poll(cx).map(|result| match result {
             Ok(r) => match r.downcast() {
                 Ok(r) => Ok(*r),
+                #[cfg(feature = "snapshot")]
+                Err(r) if r.is::<snapshot::suspended::TaskAlreadyReturned>() => {
+                    Err(snapshot::suspended::TaskAlreadyReturned.into())
+                }
                 Err(_) => bail_bug!("wrong type of value produced"),
             },
             Err(oneshot::Canceled) => bail_bug!("channel erroneously dropped"),

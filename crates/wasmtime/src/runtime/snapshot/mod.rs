@@ -326,8 +326,8 @@ impl DataImage {
 #[cfg(feature = "component-model-async")]
 pub use crate::component::concurrent::snapshot::suspended::{
     CallImage, HostEnd, HostEndImage, HostEndState, LendImage, ReissuedCall, StreamEndImage,
-    StreamImage, StreamReadImage, StreamWriteImage, SuspendedImage, SuspendedLocals, TaskImage,
-    TransmitType, WaitableSetImage,
+    StreamImage, StreamReadImage, StreamWriteImage, SuspendedImage, SuspendedLocals,
+    TaskAlreadyReturned, TaskImage, TransmitType, WaitableSetImage,
 };
 pub use crate::component::snapshot::{
     HandleInfo, HandleSlot, HandleTablesImage, InstanceHandlesImage,
