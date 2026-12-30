@@ -91,6 +91,12 @@ impl VMGcHeader {
         self.kind |= value;
     }
 
+    /// Replaces the type index, for heap images moved between engines.
+    #[cfg(all(feature = "snapshot", feature = "gc-copying"))]
+    pub fn snapshot_set_ty(&mut self, ty: VMSharedTypeIndex) {
+        self.ty = ty;
+    }
+
     /// Get this object's specific concrete type.
     pub fn ty(&self) -> Option<VMSharedTypeIndex> {
         if self.ty.is_reserved_value() {

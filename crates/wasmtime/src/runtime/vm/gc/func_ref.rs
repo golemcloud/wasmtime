@@ -108,3 +108,7 @@ impl FuncRefTable {
         }
     }
 }
+
+#[cfg(all(feature = "snapshot", feature = "gc-copying"))]
+#[path = "func_ref_snapshot.rs"]
+mod snapshot_hooks;

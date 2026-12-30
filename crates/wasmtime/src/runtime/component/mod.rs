@@ -112,6 +112,8 @@ mod linker;
 mod matching;
 mod resource_table;
 mod resources;
+#[cfg(feature = "snapshot")]
+pub(crate) mod snapshot;
 mod storage;
 pub(crate) mod store;
 pub mod types;

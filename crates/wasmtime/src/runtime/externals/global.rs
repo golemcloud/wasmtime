@@ -487,3 +487,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(feature = "snapshot", feature = "gc-copying"))]
+#[path = "global_snapshot.rs"]
+mod snapshot_hooks;

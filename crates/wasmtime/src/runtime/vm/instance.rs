@@ -1899,3 +1899,7 @@ impl PassiveElementSegment {
         &mut self.elements
     }
 }
+
+#[cfg(feature = "snapshot")]
+#[path = "instance_snapshot.rs"]
+mod snapshot_hooks;

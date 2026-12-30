@@ -1305,3 +1305,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(feature = "snapshot", has_virtual_memory))]
+#[path = "memory_snapshot.rs"]
+mod snapshot_hooks;

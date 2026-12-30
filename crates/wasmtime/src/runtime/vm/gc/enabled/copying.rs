@@ -1302,3 +1302,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "snapshot")]
+#[path = "copying_snapshot.rs"]
+mod snapshot_hooks;
+#[cfg(feature = "snapshot")]
+pub use snapshot_hooks::*;

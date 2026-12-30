@@ -702,6 +702,12 @@ pub struct ThreadHandleTable(HandleTable);
 
 #[cfg(feature = "component-model-async")]
 impl ThreadHandleTable {
+    /// Returns whether no thread handle is live.
+    #[cfg(feature = "snapshot")]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Inserts the guest thread `rep` into this table, returning the index it
     /// now resides at.
     pub fn guest_thread_insert(&mut self, counter: &mut HandleCounter, rep: u32) -> Result<u32> {
@@ -728,3 +734,9 @@ impl ThreadHandleTable {
         Ok(rep)
     }
 }
+
+#[cfg(feature = "snapshot")]
+#[path = "handle_table_snapshot.rs"]
+mod snapshot;
+#[cfg(feature = "snapshot")]
+pub use snapshot::SlotImage;
