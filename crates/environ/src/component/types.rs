@@ -396,6 +396,11 @@ impl ComponentTypes {
     pub fn resource_tables_len(&self) -> usize {
         self.resource_tables.len()
     }
+
+    /// Returns the number of function types in this component.
+    pub fn functions_len(&self) -> usize {
+        self.functions.len()
+    }
 }
 
 macro_rules! impl_index {

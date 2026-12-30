@@ -44,6 +44,8 @@ use wasmtime_environ::component::{
 pub use buffers::{ReadBuffer, VecBuffer, WriteBuffer};
 
 mod buffers;
+#[cfg(feature = "snapshot")]
+pub(crate) mod suspended;
 
 /// Enum for distinguishing between a stream or future in functions that handle
 /// both.
@@ -3233,6 +3235,11 @@ impl<T> StoreContextMut<'_, T> {
             }
         });
         let try_into = Box::new(move |ty| {
+            #[cfg(feature = "snapshot")]
+            if ty == TypeId::of::<suspended::BufferedItems>() {
+                let items = producer.with(|p| p.1.remaining().len()).ok()?;
+                return Some(Box::new(suspended::BufferedItems(items)) as Box<dyn Any>);
+            }
             let (mine, buffer) = producer.try_lock().ok()?.take()?;
             match P::try_into(mine, ty) {
                 Ok(value) => Some(value),
@@ -4322,6 +4329,8 @@ impl Instance {
         *state = TransmitLocalState::Busy;
         let transmit_handle = TableId::<TransmitHandle>::new(rep);
         let caller_thread = store.0.current_guest_thread()?;
+        #[cfg(feature = "snapshot")]
+        suspended::note_read(store.0, transmit_handle, caller_thread)?;
         let concurrent_state = store.0.concurrent_state_mut()?;
         let transmit_id = concurrent_state.get_mut(transmit_handle)?.state;
         let transmit = concurrent_state.get_mut(transmit_id)?;

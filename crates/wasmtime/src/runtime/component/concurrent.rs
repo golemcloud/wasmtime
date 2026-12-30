@@ -205,7 +205,7 @@ mod future_stream_any;
 mod futures_and_streams;
 mod observation;
 #[cfg(feature = "snapshot")]
-mod snapshot;
+pub(crate) mod snapshot;
 pub(crate) mod table;
 #[cfg(feature = "task-group-hook")]
 mod task_group_hook;
@@ -6207,6 +6207,9 @@ struct WaitableCommon {
     set: Option<TableId<WaitableSet>>,
     /// The handle with which the guest refers to this waitable, if any.
     handle: Option<u32>,
+    /// The call that created this task, if it is one that a snapshot can hold.
+    #[cfg(feature = "snapshot")]
+    origin: Option<snapshot::suspended::Origin>,
 }
 
 /// Represents a Component Model Async `waitable`.
@@ -6569,6 +6572,8 @@ enum Priority {
 
 /// Represents the Component Model Async state of a store.
 pub struct ConcurrentState {
+    #[cfg(feature = "snapshot")]
+    suspended: snapshot::suspended::SuspendedCalls,
     // Read-only mirror for call hooks. Deferred guest frames inherit this
     // snapshot until they materialize; context mutation updates both copies.
     nearest_guest_context: Option<OpaqueGuestTaskContext>,
@@ -6685,6 +6690,8 @@ pub struct ConcurrentState {
 impl Default for ConcurrentState {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "snapshot")]
+            suspended: Default::default(),
             nearest_guest_context: None,
             runtime_observer: None,
             observer_frozen: false,
@@ -6829,6 +6836,8 @@ impl ConcurrentState {
             futures: _,
 
             // These fields do not contain GC references.
+            #[cfg(feature = "snapshot")]
+                suspended: _,
             nearest_guest_context: _,
             runtime_observer: _,
             observer_frozen: _,
@@ -7305,6 +7314,9 @@ pub(crate) struct PreparedCall<R> {
     /// The `oneshot::Receiver` to which the result of the call will be
     /// delivered when it is available.
     rx: oneshot::Receiver<LiftedResult>,
+    /// See `Origin::Export`.
+    #[cfg(feature = "snapshot")]
+    unread: Arc<()>,
     _phantom: PhantomData<R>,
 }
 
@@ -7381,6 +7393,10 @@ pub(crate) fn prepare_call<T, R>(
     if !store.0.may_enter() {
         bail!(Trap::CannotEnterComponent);
     }
+    #[cfg(feature = "snapshot")]
+    snapshot::suspended::check_export_call(store.0, &handle)?;
+    #[cfg(feature = "snapshot")]
+    let unread = try_new::<Arc<_>>(())?;
 
     let (options, _flags, ty, raw_options) = handle.abi_info(store.0);
 
@@ -7442,6 +7458,8 @@ pub(crate) fn prepare_call<T, R>(
         thread,
         param_count,
         rx,
+        #[cfg(feature = "snapshot")]
+        unread,
         _phantom: PhantomData,
     })
 }
@@ -7451,6 +7469,8 @@ pub(crate) struct StagedCall<R> {
     rx: oneshot::Receiver<LiftedResult>,
     _marker: PhantomData<fn() -> R>,
     group: TaskGroupId,
+    #[cfg(feature = "snapshot")]
+    _unread: Arc<()>,
 }
 
 impl<R> StagedCall<R> {
@@ -7469,16 +7489,26 @@ impl<R> StagedCall<R> {
             thread,
             param_count,
             rx,
+            #[cfg(feature = "snapshot")]
+            unread,
             ..
         } = prepared;
 
-        stage_call0(store.as_context_mut(), handle, thread, param_count)?;
+        #[cfg(feature = "snapshot")]
+        let continues = snapshot::suspended::stage_export_call(store.0, &handle, thread, &unread)?;
+        #[cfg(not(feature = "snapshot"))]
+        let continues = false;
+        if !continues {
+            stage_call0(store.as_context_mut(), handle, thread, param_count)?;
+        }
 
         Ok(StagedCall {
             store: store.0.id(),
             rx,
             _marker: PhantomData,
             group: store.0.concurrent_state_mut()?.get_mut(thread.task)?.group,
+            #[cfg(feature = "snapshot")]
+            _unread: unread,
         })
     }
 }
@@ -7494,6 +7524,10 @@ where
         Pin::new(&mut self.rx).poll(cx).map(|result| match result {
             Ok(r) => match r.downcast() {
                 Ok(r) => Ok(*r),
+                #[cfg(feature = "snapshot")]
+                Err(r) if r.is::<snapshot::suspended::TaskAlreadyReturned>() => {
+                    Err(snapshot::suspended::TaskAlreadyReturned.into())
+                }
                 Err(_) => bail_bug!("wrong type of value produced"),
             },
             Err(oneshot::Canceled) => bail_bug!("channel erroneously dropped"),

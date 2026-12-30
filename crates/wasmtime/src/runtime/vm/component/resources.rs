@@ -196,13 +196,21 @@ impl TypedResourceIndex {
 /// State related to borrows for a specific call.
 #[derive(Default)]
 pub struct CallContext {
-    lenders: Vec<TypedResourceIndex>,
-    borrow_count: u32,
+    pub(crate) lenders: Vec<TypedResourceIndex>,
+    pub(crate) borrow_count: u32,
+    /// Whether the call borrowed through a `borrow` handle of a guest. This has
+    /// no lender, and the guest may drop that handle during the call.
+    #[cfg(all(feature = "snapshot", feature = "component-model-async"))]
+    pub(crate) forwards_borrow: bool,
 }
 
 impl CallContext {
     #[cfg_attr(not(feature = "component-model-async"), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(all(feature = "snapshot", feature = "component-model-async"))]
+        if self.forwards_borrow {
+            return false;
+        }
         self.lenders.is_empty() && self.borrow_count == 0
     }
 }
@@ -347,6 +355,10 @@ impl ResourceTables<'_> {
         if is_own {
             self.current_scope()?.lenders.push(index);
         }
+        #[cfg(all(feature = "snapshot", feature = "component-model-async"))]
+        if !is_own && matches!(index, TypedResourceIndex::Component { .. }) {
+            self.current_scope()?.forwards_borrow = true;
+        }
         Ok(rep)
     }
 
@@ -380,6 +392,10 @@ impl ResourceTables<'_> {
         let cx = self.current_scope()?;
         if cx.borrow_count > 0 {
             bail!("borrow handles still remain at the end of the call")
+        }
+        #[cfg(all(feature = "snapshot", feature = "component-model-async"))]
+        {
+            cx.forwards_borrow = false;
         }
         for lender in mem::take(&mut cx.lenders) {
             // Note the panics here which should never get triggered in theory
