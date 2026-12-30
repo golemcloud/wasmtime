@@ -388,6 +388,16 @@ fn handle_tables_keep_the_free_list_order_guest_resources_and_the_live_handle_co
     guest(&mut live, &instance, "drop", &[1])?;
     guest(&mut live, &instance, "drop", &[3])?;
     let tables = instance.capture_handle_tables(&mut live)?;
+    assert_eq!(
+        instance.handle_table_slots(&mut live),
+        tables
+            .instances
+            .iter()
+            .map(|t| t.slots.len())
+            .sum::<usize>(),
+        "the slot count, free slots included, is what the capture exports"
+    );
+    assert_eq!(instance.handle_table_slots(&mut live), 6);
     let core = instance.snapshot_core_instances(&mut live).remove(0);
     let bytes = core
         .snapshot_memories(&mut live)

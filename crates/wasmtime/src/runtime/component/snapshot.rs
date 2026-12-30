@@ -110,6 +110,24 @@ impl Instance {
         out
     }
 
+    /// The number of handle table slots, free or taken, of all
+    /// (sub)instances. [`Instance::capture_handle_tables`] exports one slot
+    /// for each, so an embedder can bound what a capture allocates before it
+    /// captures.
+    pub fn handle_table_slots(&self, mut store: impl AsContextMut) -> usize {
+        let store = store.as_context_mut().0;
+        let id = self.id();
+        id.assert_belongs_to(store.id());
+        let (mut instance, _, _) = store.store_data_mut().runtime_image_parts(id.instance());
+        instance
+            .as_mut()
+            .instance_states()
+            .0
+            .iter_mut()
+            .map(|(_, state)| state.handle_table().slot_count())
+            .sum()
+    }
+
     /// Exports the handle tables of this instance, which must be idle (see
     /// [`Instance::runtime_image_violations`]).
     ///

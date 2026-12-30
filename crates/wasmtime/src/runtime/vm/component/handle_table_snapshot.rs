@@ -16,6 +16,12 @@ pub enum SlotImage {
 }
 
 impl HandleTable {
+    /// The number of slots, free or taken, that [`HandleTable::export`]
+    /// exports.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
     /// Exports every slot, including the free list, so that
     /// [`HandleTable::import`] reproduces the same handle indices and the
     /// same order of future allocations.
